@@ -1,0 +1,6 @@
+{
+  "name": "EnergyWise",
+  "description": "AI-powered Smart Energy Optimization & Management Platform for monitoring consumption, detecting wastage, forecasting demand, and estimating electricity costs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
