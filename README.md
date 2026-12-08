@@ -44,6 +44,20 @@ EnergyWise is a production-ready full-stack SaaS platform built for campuses, of
    npm run dev
    ```
 
+## Deployment (Vercel & Cloud Run / Node)
+
+### Deploying to Vercel
+1. Ensure your Vercel **Project Name** uses only lowercase letters, digits, `.`, `_`, or `-` (for example `energywise` — no spaces).
+2. `vercel.json` and `api/index.ts` automatically build the Vite frontend (`dist/`) and serve `/api/*` via Express serverless functions.
+3. Configure environment variables in Vercel Project Settings:
+   - `DATABASE_URL` (Supabase / PostgreSQL connection string) or Cloud SQL `SQL_*` credentials
+   - `SESSION_SECRET` (32+ random characters)
+   - `GEMINI_API_KEY` (optional, for Gemini AI energy audits; falls back to the Rule-Based Engine when omitted)
+
+### Deploying to Cloud Run / Docker / Node
+1. Run `npm run build` to bundle the frontend into `dist/`.
+2. Start the production server on port `3000` (or `$PORT`) via `NODE_ENV=production npm start`.
+
 ---
 
 ## Demo Mode for Judges

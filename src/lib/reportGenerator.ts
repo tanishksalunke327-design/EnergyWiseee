@@ -1,5 +1,5 @@
-import { jsPDF } from 'jspdf';
 import { generateSafeCsv } from './csvUtils';
+import { formatUtcTimestamp } from './dateUtils';
 import { formatINR } from './energyCalculations';
 import type {
   AIRecommendation,
@@ -67,7 +67,8 @@ export function exportReportCsv(payload: ReportPayload): void {
   URL.revokeObjectURL(url);
 }
 
-export function exportReportPdf(payload: ReportPayload): void {
+export async function exportReportPdf(payload: ReportPayload): Promise<void> {
+  const { jsPDF } = await import('jspdf');
   const doc = new jsPDF({ unit: 'pt', format: 'a4' });
   const pageWidth = doc.internal.pageSize.getWidth();
   const margin = 44;
@@ -95,7 +96,7 @@ export function exportReportPdf(payload: ReportPayload): void {
   if (payload.isDemoMode) {
     doc.text('DEMO DATA REPORT — Simulated campus telemetry for evaluation', margin, 72);
   } else {
-    doc.text(`Generated ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC`, margin, 72);
+    doc.text(`Generated ${formatUtcTimestamp()} UTC`, margin, 72);
   }
 
   y = 114;

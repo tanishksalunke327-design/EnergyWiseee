@@ -16,6 +16,7 @@ import {
 import { useWorkspace } from '../context/WorkspaceContext';
 import { formatINR, formatKwh } from '../lib/energyCalculations';
 import { generateEnergyForecast } from '../lib/forecasting';
+import { DepartmentSelect, KpiCard } from './ui/SharedWidgets';
 
 export const EnergyAnalyticsView: React.FC = () => {
   const { departments, readings, alerts, user, resolveAlert } = useWorkspace();
@@ -91,21 +92,13 @@ export const EnergyAnalyticsView: React.FC = () => {
 
         <div className="flex flex-wrap items-center gap-3">
           {departments.length > 1 && (
-            <select
-              aria-label="Filter analytics by department"
+            <DepartmentSelect
+              ariaLabel="Filter analytics by department"
+              departments={departments}
               value={selectedDept}
-              onChange={(e) =>
-                setSelectedDept(e.target.value === 'all' ? 'all' : Number(e.target.value))
-              }
+              onChange={(v) => setSelectedDept(v === 'all' ? 'all' : Number(v))}
               className="px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
-            >
-              <option value="all">All Departments</option>
-              {departments.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.name}
-                </option>
-              ))}
-            </select>
+            />
           )}
           <input
             type="date"
@@ -337,21 +330,13 @@ export const EnergyPredictionView: React.FC = () => {
         </div>
 
         {departments.length > 1 && (
-          <select
-            aria-label="Filter forecast by department"
+          <DepartmentSelect
+            ariaLabel="Filter forecast by department"
+            departments={departments}
             value={selectedDept}
-            onChange={(e) =>
-              setSelectedDept(e.target.value === 'all' ? 'all' : Number(e.target.value))
-            }
+            onChange={(v) => setSelectedDept(v === 'all' ? 'all' : Number(v))}
             className="px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
-          >
-            <option value="all">All Departments</option>
-            {departments.map((d) => (
-              <option key={d.id} value={d.id}>
-                {d.name}
-              </option>
-            ))}
-          </select>
+          />
         )}
       </div>
 
@@ -369,38 +354,28 @@ export const EnergyPredictionView: React.FC = () => {
       )}
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <p className="text-xs font-medium text-slate-500">Est. Next Week Consumption</p>
-          <p className="font-mono text-2xl font-bold text-slate-950 mt-1.5 tabular-nums">
-            {formatKwh(forecast.nextWeekKwh)}
-          </p>
-          <p className="text-xs text-slate-500 mt-1">7-day statistical estimate</p>
-        </div>
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <p className="text-xs font-medium text-slate-500">Est. Next Month Consumption</p>
-          <p className="font-mono text-2xl font-bold text-blue-700 mt-1.5 tabular-nums">
-            {formatKwh(forecast.nextMonthKwh)}
-          </p>
-          <p className="text-xs text-slate-500 mt-1">30-day statistical estimate</p>
-        </div>
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <p className="text-xs font-medium text-slate-500">Expected Monthly Bill (Est.)</p>
-          <p className="font-mono text-2xl font-bold text-slate-950 mt-1.5 tabular-nums">
-            {formatINR(forecast.estimatedMonthlyBillInr)}
-          </p>
-          <p className="text-xs text-slate-500 mt-1">
-            At ₹{organization?.defaultRatePerKwh ?? 8.5}/kWh tariff
-          </p>
-        </div>
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <p className="text-xs font-medium text-slate-500">Est. Optimization Potential</p>
-          <p className="font-mono text-2xl font-bold text-emerald-800 mt-1.5 tabular-nums">
-            {formatKwh(forecast.estimatedPotentialSavingsKwh)}
-          </p>
-          <p className="text-xs text-slate-500 mt-1">
-            Conservative 12% peak-trim scenario
-          </p>
-        </div>
+        <KpiCard
+          label="Est. Next Week Consumption"
+          value={formatKwh(forecast.nextWeekKwh)}
+          subtitle="7-day statistical estimate"
+        />
+        <KpiCard
+          label="Est. Next Month Consumption"
+          value={formatKwh(forecast.nextMonthKwh)}
+          valueClassName="text-blue-700"
+          subtitle="30-day statistical estimate"
+        />
+        <KpiCard
+          label="Expected Monthly Bill (Est.)"
+          value={formatINR(forecast.estimatedMonthlyBillInr)}
+          subtitle={`At ₹${organization?.defaultRatePerKwh ?? 8.5}/kWh tariff`}
+        />
+        <KpiCard
+          label="Est. Optimization Potential"
+          value={formatKwh(forecast.estimatedPotentialSavingsKwh)}
+          valueClassName="text-emerald-800"
+          subtitle="Conservative 12% peak-trim scenario"
+        />
       </div>
 
       <div className="bg-white border border-slate-200 rounded-xl p-5">

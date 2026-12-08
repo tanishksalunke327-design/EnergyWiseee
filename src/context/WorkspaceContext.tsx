@@ -1,7 +1,17 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { signInWithPopup, signOut } from 'firebase/auth';
 import { detectEnergyAlerts } from '../lib/alertsEngine';
 import { runRuleBasedAnalysis } from '../lib/aiAnalyzer';
+import { parseAndValidateReadingsCsv } from '../lib/csvUtils';
+import { formatUtcTimestamp } from '../lib/dateUtils';
 import { buildDemoDataset } from '../lib/demoData';
 import {
   calculateDepartmentPerformance,
@@ -9,7 +19,6 @@ import {
   calculateReadingConsumption,
 } from '../lib/energyCalculations';
 import { auth, googleAuthProvider } from '../lib/firebase';
-import { parseAndValidateReadingsCsv } from '../lib/csvUtils';
 import type {
   AIRecommendation,
   AuditLog,
@@ -48,6 +57,19 @@ export interface ToastMessage {
   id: string;
   type: 'success' | 'error' | 'info';
   text: string;
+}
+
+interface WorkspaceSnapshot {
+  organization: Organization | null;
+  departments?: Department[];
+  readings?: EnergyReading[];
+  rates?: ElectricityRate[];
+  alerts?: EnergyAlert[];
+  wastageReports?: WastageReport[];
+  recommendations?: AIRecommendation[];
+  goals?: EnergyGoal[];
+  users?: UserProfile[];
+  auditLogs?: AuditLog[];
 }
 
 interface WorkspaceContextValue {
@@ -174,41 +196,103 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
+  const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+
   // Store full demo dataset separately so role-switching in Demo Mode filters cleanly
   const [demoStore, setDemoStore] = useState(() => buildDemoDataset());
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      timers.forEach((timerId) => clearTimeout(timerId));
+      timers.clear();
+    };
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    const timerId = toastTimersRef.current.get(id);
+    if (timerId) {
+      clearTimeout(timerId);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
 
   const notify = useCallback((type: ToastMessage['type'], text: string) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     setToasts((prev) => [...prev, { id, type, text }]);
-    setTimeout(() => {
+    const timerId = setTimeout(() => {
+      toastTimersRef.current.delete(id);
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 4500);
+    toastTimersRef.current.set(id, timerId);
   }, []);
 
-  const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
+  const applyWorkspaceSnapshot = useCallback((ws: WorkspaceSnapshot) => {
+    setOrganization(ws.organization);
+    setDepartments(ws.departments ?? []);
+    setReadings(ws.readings ?? []);
+    setRates(ws.rates ?? []);
+    setAlerts(ws.alerts ?? []);
+    setWastageReports(ws.wastageReports ?? []);
+    setRecommendations(ws.recommendations ?? []);
+    setGoals(ws.goals ?? []);
+    setUsers(ws.users ?? []);
+    setAuditLogs(ws.auditLogs ?? []);
+  }, []);
+
+  const clearWorkspaceState = useCallback(() => {
+    setUser(null);
+    setOrganization(null);
+    setDepartments([]);
+    setReadings([]);
+    setRates([]);
+    setAlerts([]);
+    setWastageReports([]);
+    setRecommendations([]);
+    setGoals([]);
+    setUsers([]);
+    setAuditLogs([]);
   }, []);
 
   const apiFetch = useCallback(
-    async (url: string, options: RequestInit = {}) => {
-      const headers = new Headers(options.headers);
-      if (!headers.has('Content-Type') && options.body) {
+    async <T = Record<string, unknown>>(
+      url: string,
+      options: RequestInit & { tokenOverride?: string } = {}
+    ): Promise<T> => {
+      const { tokenOverride, ...fetchOptions } = options;
+      const headers = new Headers(fetchOptions.headers);
+      if (!headers.has('Content-Type') && fetchOptions.body) {
         headers.set('Content-Type', 'application/json');
       }
       headers.set('X-Requested-With', 'EnergyWiseSPA');
-      if (authToken) {
-        headers.set('Authorization', `Bearer ${authToken}`);
+      const effectiveToken = tokenOverride ?? authToken;
+      if (effectiveToken) {
+        headers.set('Authorization', `Bearer ${effectiveToken}`);
       }
-      const res = await fetch(url, {
-        ...options,
-        headers,
-        credentials: 'include',
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.error || `Request failed (${res.status})`);
+
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
+      try {
+        const res = await fetch(url, {
+          ...fetchOptions,
+          headers,
+          credentials: 'include',
+          signal: fetchOptions.signal ?? controller.signal,
+        });
+        const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+        if (!res.ok) {
+          throw new Error(data.error || `Request failed (${res.status})`);
+        }
+        return data;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          throw new Error('Request timed out. Please check your connection and try again.');
+        }
+        throw err;
+      } finally {
+        clearTimeout(timeoutId);
       }
-      return data;
     },
     [authToken]
   );
@@ -221,38 +305,34 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const deptId = targetUser.departmentId;
 
       setUser(targetUser);
-      setOrganization(dataset.organization);
-      setDepartments(
-        isAdmin ? dataset.departments : dataset.departments.filter((d) => d.id === deptId)
-      );
-      setReadings(
-        isAdmin ? dataset.readings : dataset.readings.filter((r) => r.departmentId === deptId)
-      );
-      setRates(dataset.rates);
-      setAlerts(
-        isAdmin ? dataset.alerts : dataset.alerts.filter((a) => a.departmentId === deptId)
-      );
-      setWastageReports(
-        isAdmin
+      applyWorkspaceSnapshot({
+        organization: dataset.organization,
+        departments: isAdmin
+          ? dataset.departments
+          : dataset.departments.filter((d) => d.id === deptId),
+        readings: isAdmin
+          ? dataset.readings
+          : dataset.readings.filter((r) => r.departmentId === deptId),
+        rates: dataset.rates,
+        alerts: isAdmin
+          ? dataset.alerts
+          : dataset.alerts.filter((a) => a.departmentId === deptId),
+        wastageReports: isAdmin
           ? dataset.wastageReports
-          : dataset.wastageReports.filter((w) => w.departmentId === deptId)
-      );
-      setRecommendations(
-        isAdmin
+          : dataset.wastageReports.filter((w) => w.departmentId === deptId),
+        recommendations: isAdmin
           ? dataset.recommendations
           : dataset.recommendations.filter(
               (r) => r.departmentId === null || r.departmentId === deptId
-            )
-      );
-      setGoals(
-        isAdmin
+            ),
+        goals: isAdmin
           ? dataset.goals
-          : dataset.goals.filter((g) => g.departmentId === null || g.departmentId === deptId)
-      );
-      setUsers(isAdmin ? dataset.users : []);
-      setAuditLogs([]);
+          : dataset.goals.filter((g) => g.departmentId === null || g.departmentId === deptId),
+        users: isAdmin ? dataset.users : [],
+        auditLogs: [],
+      });
     },
-    []
+    [applyWorkspaceSnapshot]
   );
 
   const enterDemoMode = useCallback(
@@ -280,30 +360,15 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const exitDemoMode = useCallback(() => {
     setIsDemoMode(false);
-    setUser(null);
-    setOrganization(null);
-    setDepartments([]);
-    setReadings([]);
-    setAlerts([]);
-    setWastageReports([]);
-    setRecommendations([]);
+    clearWorkspaceState();
     setPage('landing');
-  }, []);
+  }, [clearWorkspaceState]);
 
   const refreshWorkspace = useCallback(async () => {
     if (isDemoMode) return;
-    const data = await apiFetch('/api/workspace');
-    setOrganization(data.organization);
-    setDepartments(data.departments ?? []);
-    setReadings(data.readings ?? []);
-    setRates(data.rates ?? []);
-    setAlerts(data.alerts ?? []);
-    setWastageReports(data.wastageReports ?? []);
-    setRecommendations(data.recommendations ?? []);
-    setGoals(data.goals ?? []);
-    setUsers(data.users ?? []);
-    setAuditLogs(data.auditLogs ?? []);
-  }, [apiFetch, isDemoMode]);
+    const data = await apiFetch<WorkspaceSnapshot>('/api/workspace');
+    applyWorkspaceSnapshot(data);
+  }, [apiFetch, applyWorkspaceSnapshot, isDemoMode]);
 
   // Restore cookie session on mount or ?autostart=1 for automated test journeys
   useEffect(() => {
@@ -319,26 +384,20 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       try {
         const res = await fetch('/api/auth/session', { credentials: 'include' });
         if (res.ok && active) {
-          const session = await res.json();
+          const session = (await res.json()) as {
+            authenticated: boolean;
+            user: UserProfile | null;
+            organization: Organization | null;
+          };
           if (!session.authenticated || !session.user) {
             return;
           }
           setUser(session.user);
           setOrganization(session.organization);
-          const ws = await fetch('/api/workspace', { credentials: 'include' }).then((r) =>
-            r.ok ? r.json() : null
-          );
+          const wsRes = await fetch('/api/workspace', { credentials: 'include' });
+          const ws = wsRes.ok ? ((await wsRes.json()) as WorkspaceSnapshot) : null;
           if (ws && active) {
-            setOrganization(ws.organization);
-            setDepartments(ws.departments ?? []);
-            setReadings(ws.readings ?? []);
-            setRates(ws.rates ?? []);
-            setAlerts(ws.alerts ?? []);
-            setWastageReports(ws.wastageReports ?? []);
-            setRecommendations(ws.recommendations ?? []);
-            setGoals(ws.goals ?? []);
-            setUsers(ws.users ?? []);
-            setAuditLogs(ws.auditLogs ?? []);
+            applyWorkspaceSnapshot(ws);
             setPage('dashboard');
           }
         }
@@ -352,36 +411,32 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return () => {
       active = false;
     };
-  }, [enterDemoMode]);
+  }, [applyWorkspaceSnapshot, enterDemoMode]);
+
+  const hydrateAfterAuth = useCallback(
+    async (token: string, authUser: UserProfile) => {
+      setIsDemoMode(false);
+      setAuthToken(token);
+      setUser(authUser);
+      const ws = await apiFetch<WorkspaceSnapshot>('/api/workspace', { tokenOverride: token }).catch(
+        () => null
+      );
+      if (ws) {
+        applyWorkspaceSnapshot(ws);
+      }
+      setPage('dashboard');
+    },
+    [apiFetch, applyWorkspaceSnapshot]
+  );
 
   const loginWithEmail = useCallback(
     async (email: string, password: string) => {
       try {
-        const data = await apiFetch('/api/auth/login', {
+        const data = await apiFetch<{ user: UserProfile; token: string }>('/api/auth/login', {
           method: 'POST',
           body: JSON.stringify({ email, password }),
         });
-        setIsDemoMode(false);
-        setAuthToken(data.token);
-        setUser(data.user);
-        const wsRes = await fetch('/api/workspace', {
-          headers: { Authorization: `Bearer ${data.token}` },
-          credentials: 'include',
-        });
-        if (wsRes.ok) {
-          const ws = await wsRes.json();
-          setOrganization(ws.organization);
-          setDepartments(ws.departments ?? []);
-          setReadings(ws.readings ?? []);
-          setRates(ws.rates ?? []);
-          setAlerts(ws.alerts ?? []);
-          setWastageReports(ws.wastageReports ?? []);
-          setRecommendations(ws.recommendations ?? []);
-          setGoals(ws.goals ?? []);
-          setUsers(ws.users ?? []);
-          setAuditLogs(ws.auditLogs ?? []);
-        }
-        setPage('dashboard');
+        await hydrateAfterAuth(data.token, data.user);
         notify('success', `Welcome back, ${data.user.fullName}.`);
         return true;
       } catch (err) {
@@ -389,7 +444,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return false;
       }
     },
-    [apiFetch, notify]
+    [apiFetch, hydrateAfterAuth, notify]
   );
 
   const registerWithEmail = useCallback(
@@ -400,31 +455,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       organizationName?: string;
     }) => {
       try {
-        const data = await apiFetch('/api/auth/register', {
+        const data = await apiFetch<{ user: UserProfile; token: string }>('/api/auth/register', {
           method: 'POST',
           body: JSON.stringify(payload),
         });
-        setIsDemoMode(false);
-        setAuthToken(data.token);
-        setUser(data.user);
-        const wsRes = await fetch('/api/workspace', {
-          headers: { Authorization: `Bearer ${data.token}` },
-          credentials: 'include',
-        });
-        if (wsRes.ok) {
-          const ws = await wsRes.json();
-          setOrganization(ws.organization);
-          setDepartments(ws.departments ?? []);
-          setReadings(ws.readings ?? []);
-          setRates(ws.rates ?? []);
-          setAlerts(ws.alerts ?? []);
-          setWastageReports(ws.wastageReports ?? []);
-          setRecommendations(ws.recommendations ?? []);
-          setGoals(ws.goals ?? []);
-          setUsers(ws.users ?? []);
-          setAuditLogs(ws.auditLogs ?? []);
-        }
-        setPage('dashboard');
+        await hydrateAfterAuth(data.token, data.user);
         notify('success', 'Account created and workspace initialized.');
         return true;
       } catch (err) {
@@ -432,45 +467,25 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return false;
       }
     },
-    [apiFetch, notify]
+    [apiFetch, hydrateAfterAuth, notify]
   );
 
   const loginWithGoogle = useCallback(async () => {
     try {
       const cred = await signInWithPopup(auth, googleAuthProvider);
       const idToken = await cred.user.getIdToken();
-      const data = await apiFetch('/api/auth/google', {
+      const data = await apiFetch<{ user: UserProfile; token: string }>('/api/auth/google', {
         method: 'POST',
         body: JSON.stringify({ idToken }),
       });
-      setIsDemoMode(false);
-      setAuthToken(data.token);
-      setUser(data.user);
-      const wsRes = await fetch('/api/workspace', {
-        headers: { Authorization: `Bearer ${data.token}` },
-        credentials: 'include',
-      });
-      if (wsRes.ok) {
-        const ws = await wsRes.json();
-        setOrganization(ws.organization);
-        setDepartments(ws.departments ?? []);
-        setReadings(ws.readings ?? []);
-        setRates(ws.rates ?? []);
-        setAlerts(ws.alerts ?? []);
-        setWastageReports(ws.wastageReports ?? []);
-        setRecommendations(ws.recommendations ?? []);
-        setGoals(ws.goals ?? []);
-        setUsers(ws.users ?? []);
-        setAuditLogs(ws.auditLogs ?? []);
-      }
-      setPage('dashboard');
+      await hydrateAfterAuth(data.token, data.user);
       notify('success', `Signed in with Google as ${data.user.fullName}.`);
       return true;
     } catch (err) {
       notify('error', (err as Error).message || 'Google Sign-In failed.');
       return false;
     }
-  }, [apiFetch, notify]);
+  }, [apiFetch, hydrateAfterAuth, notify]);
 
   const logout = useCallback(async () => {
     if (isDemoMode) {
@@ -485,412 +500,433 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       // Ignore logout network error
     }
     setAuthToken(null);
-    setUser(null);
-    setOrganization(null);
-    setDepartments([]);
-    setReadings([]);
-    setAlerts([]);
-    setWastageReports([]);
-    setRecommendations([]);
-    setUsers([]);
-    setAuditLogs([]);
+    clearWorkspaceState();
     setPage('landing');
     notify('info', 'Signed out securely.');
-  }, [apiFetch, exitDemoMode, isDemoMode, notify]);
+  }, [apiFetch, clearWorkspaceState, exitDemoMode, isDemoMode, notify]);
 
   // =====================================
   // CRUD ACTIONS (LIVE DB vs ISOLATED DEMO)
   // =====================================
-  const addReading: WorkspaceContextValue['addReading'] = async (input) => {
-    if (isDemoMode) {
-      const calc = calculateReadingConsumption({
-        readingType: input.readingType,
-        consumptionKwh: input.consumptionKwh,
-        currentMeterReading: input.meterReadingValue,
-        previousMeterReading: input.previousMeterReading,
-      });
-      if (!calc.valid) {
-        notify('error', calc.error || 'Invalid reading.');
-        return false;
-      }
-      const dup = demoStore.readings.some(
-        (r) =>
-          r.departmentId === input.departmentId &&
-          r.meterId.toUpperCase() === input.meterId.toUpperCase() &&
-          r.readingDate === input.readingDate
-      );
-      if (dup) {
-        notify('error', 'Duplicate reading for this department, meter ID, and date.');
-        return false;
-      }
-      const rate = input.ratePerKwh ?? demoStore.organization.defaultRatePerKwh;
-      const { estimatedCostInr } = calculateElectricityCost(calc.consumptionKwh, rate);
-      const dept = demoStore.departments.find((d) => d.id === input.departmentId);
-      const newReading: EnergyReading = {
-        id: Date.now(),
-        organizationId: demoStore.organization.id,
-        departmentId: input.departmentId,
-        departmentName: dept?.name,
-        meterId: input.meterId.toUpperCase(),
-        readingDate: input.readingDate,
-        readingType: input.readingType,
-        meterReadingValue: input.meterReadingValue ?? null,
-        previousMeterReading: input.previousMeterReading ?? null,
-        consumptionKwh: calc.consumptionKwh,
-        ratePerKwh: rate,
-        estimatedCostInr,
-        peakKwh: Number((calc.consumptionKwh * 0.62).toFixed(1)),
-        offPeakKwh: Number((calc.consumptionKwh * 0.38).toFixed(1)),
-        notes: input.notes ?? null,
-      };
-      const updatedReadings = [newReading, ...demoStore.readings];
-      const detected = detectEnergyAlerts(
-        demoStore.departments,
-        updatedReadings,
-        demoStore.wastageReports,
-        demoStore.organization.alertSpikeThresholdPct
-      );
-      const existingKeys = new Set(demoStore.alerts.map((a) => a.eventKey));
-      const newAlerts: EnergyAlert[] = detected
-        .filter((c) => !existingKeys.has(c.eventKey))
-        .map((c, i) => ({
-          id: Date.now() + i,
+  const addReading: WorkspaceContextValue['addReading'] = useCallback(
+    async (input) => {
+      if (isDemoMode) {
+        const calc = calculateReadingConsumption({
+          readingType: input.readingType,
+          consumptionKwh: input.consumptionKwh,
+          currentMeterReading: input.meterReadingValue,
+          previousMeterReading: input.previousMeterReading,
+        });
+        if (!calc.valid) {
+          notify('error', calc.error || 'Invalid reading.');
+          return false;
+        }
+        const dup = demoStore.readings.some(
+          (r) =>
+            r.departmentId === input.departmentId &&
+            r.meterId.toUpperCase() === input.meterId.toUpperCase() &&
+            r.readingDate === input.readingDate
+        );
+        if (dup) {
+          notify('error', 'Duplicate reading for this department, meter ID, and date.');
+          return false;
+        }
+        const rate = input.ratePerKwh ?? demoStore.organization.defaultRatePerKwh;
+        const { estimatedCostInr } = calculateElectricityCost(calc.consumptionKwh, rate);
+        const dept = demoStore.departments.find((d) => d.id === input.departmentId);
+        const newReading: EnergyReading = {
+          id: Date.now(),
           organizationId: demoStore.organization.id,
-          departmentId: c.departmentId,
-          departmentName: demoStore.departments.find((d) => d.id === c.departmentId)?.name ?? 'Organization',
-          severity: c.severity,
-          category: c.category,
-          eventKey: c.eventKey,
-          title: c.title,
-          description: c.description,
-          baselineKwh: c.baselineKwh,
-          observedKwh: c.observedKwh,
-          status: 'open',
-          createdAt: new Date().toISOString(),
-        }));
+          departmentId: input.departmentId,
+          departmentName: dept?.name,
+          meterId: input.meterId.toUpperCase(),
+          readingDate: input.readingDate,
+          readingType: input.readingType,
+          meterReadingValue: input.meterReadingValue ?? null,
+          previousMeterReading: input.previousMeterReading ?? null,
+          consumptionKwh: calc.consumptionKwh,
+          ratePerKwh: rate,
+          estimatedCostInr,
+          peakKwh: Number((calc.consumptionKwh * 0.62).toFixed(1)),
+          offPeakKwh: Number((calc.consumptionKwh * 0.38).toFixed(1)),
+          notes: input.notes ?? null,
+        };
+        const updatedReadings = [newReading, ...demoStore.readings];
+        const detected = detectEnergyAlerts(
+          demoStore.departments,
+          updatedReadings,
+          demoStore.wastageReports,
+          demoStore.organization.alertSpikeThresholdPct
+        );
+        const existingKeys = new Set(demoStore.alerts.map((a) => a.eventKey));
+        const deptNameMap = new Map(demoStore.departments.map((d) => [d.id, d.name]));
+        const newAlerts: EnergyAlert[] = detected
+          .filter((c) => !existingKeys.has(c.eventKey))
+          .map((c, i) => ({
+            id: Date.now() + i,
+            organizationId: demoStore.organization.id,
+            departmentId: c.departmentId,
+            departmentName: c.departmentId ? deptNameMap.get(c.departmentId) ?? 'Organization' : 'Organization',
+            severity: c.severity,
+            category: c.category,
+            eventKey: c.eventKey,
+            title: c.title,
+            description: c.description,
+            baselineKwh: c.baselineKwh,
+            observedKwh: c.observedKwh,
+            status: 'open',
+            createdAt: new Date().toISOString(),
+          }));
 
-      const nextStore = {
-        ...demoStore,
-        readings: updatedReadings,
-        alerts: [...newAlerts, ...demoStore.alerts],
-      };
-      setDemoStore(nextStore);
-      applyDemoRoleView(nextStore, user?.role ?? 'admin');
-      notify('success', 'Demo reading recorded locally (does not modify live database).');
-      return true;
-    }
-
-    try {
-      await apiFetch('/api/readings', { method: 'POST', body: JSON.stringify(input) });
-      await refreshWorkspace();
-      notify('success', 'Meter reading saved to database.');
-      return true;
-    } catch (err) {
-      notify('error', (err as Error).message);
-      return false;
-    }
-  };
-
-  const updateReading: WorkspaceContextValue['updateReading'] = async (id, input) => {
-    if (isDemoMode) {
-      if (input.consumptionKwh < 0 || input.ratePerKwh <= 0) {
-        notify('error', 'Consumption cannot be negative and rate must be positive.');
-        return false;
-      }
-      const { estimatedCostInr } = calculateElectricityCost(input.consumptionKwh, input.ratePerKwh);
-      const nextStore = {
-        ...demoStore,
-        readings: demoStore.readings.map((r) =>
-          r.id === id
-            ? {
-                ...r,
-                consumptionKwh: input.consumptionKwh,
-                ratePerKwh: input.ratePerKwh,
-                estimatedCostInr,
-                notes: input.notes ?? r.notes,
-              }
-            : r
-        ),
-      };
-      setDemoStore(nextStore);
-      applyDemoRoleView(nextStore, user?.role ?? 'admin');
-      notify('success', 'Demo reading updated.');
-      return true;
-    }
-    try {
-      await apiFetch(`/api/readings/${id}`, { method: 'PATCH', body: JSON.stringify(input) });
-      await refreshWorkspace();
-      notify('success', 'Meter reading updated.');
-      return true;
-    } catch (err) {
-      notify('error', (err as Error).message);
-      return false;
-    }
-  };
-
-  const deleteReading: WorkspaceContextValue['deleteReading'] = async (id) => {
-    if (isDemoMode) {
-      const nextStore = {
-        ...demoStore,
-        readings: demoStore.readings.filter((r) => r.id !== id),
-      };
-      setDemoStore(nextStore);
-      applyDemoRoleView(nextStore, user?.role ?? 'admin');
-      notify('success', 'Demo reading deleted.');
-      return true;
-    }
-    try {
-      await apiFetch(`/api/readings/${id}`, { method: 'DELETE' });
-      await refreshWorkspace();
-      notify('success', 'Meter reading deleted.');
-      return true;
-    } catch (err) {
-      notify('error', (err as Error).message);
-      return false;
-    }
-  };
-
-  const importReadingsCsv: WorkspaceContextValue['importReadingsCsv'] = async (csvText) => {
-    if (isDemoMode) {
-      const existingKeys = new Set(
-        demoStore.readings.map(
-          (r) => `${r.departmentId}::${r.meterId.toUpperCase()}::${r.readingDate}`
-        )
-      );
-      const summary = parseAndValidateReadingsCsv(
-        csvText,
-        demoStore.departments,
-        existingKeys,
-        demoStore.organization.defaultRatePerKwh
-      );
-      if (summary.parsedRecords.length > 0) {
-        const added: EnergyReading[] = summary.parsedRecords.map((rec, i) => ({
-          id: Date.now() + i,
-          organizationId: demoStore.organization.id,
-          departmentId: rec.departmentId,
-          departmentName: rec.departmentName,
-          meterId: rec.meterId,
-          readingDate: rec.readingDate,
-          readingType: rec.readingType,
-          meterReadingValue: rec.meterReadingValue,
-          previousMeterReading: rec.previousMeterReading,
-          consumptionKwh: rec.consumptionKwh,
-          ratePerKwh: rec.ratePerKwh,
-          estimatedCostInr: rec.estimatedCostInr,
-          peakKwh: rec.peakKwh,
-          offPeakKwh: rec.offPeakKwh,
-        }));
         const nextStore = {
           ...demoStore,
-          readings: [...added, ...demoStore.readings],
+          readings: updatedReadings,
+          alerts: [...newAlerts, ...demoStore.alerts],
         };
         setDemoStore(nextStore);
         applyDemoRoleView(nextStore, user?.role ?? 'admin');
+        notify('success', 'Demo reading recorded locally (does not modify live database).');
+        return true;
       }
-      notify(
-        summary.importedCount > 0 ? 'success' : 'error',
-        `CSV processed: ${summary.importedCount} imported, ${summary.failedCount} failed, ${summary.duplicateCount} duplicates.`
-      );
-      return summary;
-    }
 
-    try {
-      const summary = await apiFetch('/api/readings/import-csv', {
-        method: 'POST',
-        body: JSON.stringify({ csvText }),
-      });
-      await refreshWorkspace();
-      notify(
-        summary.importedCount > 0 ? 'success' : 'error',
-        `CSV imported: ${summary.importedCount} saved, ${summary.failedCount} failed, ${summary.duplicateCount} duplicates.`
-      );
-      return summary;
-    } catch (err) {
-      notify('error', (err as Error).message);
-      return null;
-    }
-  };
+      try {
+        await apiFetch('/api/readings', { method: 'POST', body: JSON.stringify(input) });
+        await refreshWorkspace();
+        notify('success', 'Meter reading saved to database.');
+        return true;
+      } catch (err) {
+        notify('error', (err as Error).message);
+        return false;
+      }
+    },
+    [apiFetch, applyDemoRoleView, demoStore, isDemoMode, notify, refreshWorkspace, user?.role]
+  );
 
-  const saveDepartment: WorkspaceContextValue['saveDepartment'] = async (dept, existingId) => {
-    if (isDemoMode) {
-      if (existingId) {
+  const updateReading: WorkspaceContextValue['updateReading'] = useCallback(
+    async (id, input) => {
+      if (isDemoMode) {
+        if (input.consumptionKwh < 0 || input.ratePerKwh <= 0) {
+          notify('error', 'Consumption cannot be negative and rate must be positive.');
+          return false;
+        }
+        const { estimatedCostInr } = calculateElectricityCost(input.consumptionKwh, input.ratePerKwh);
         const nextStore = {
           ...demoStore,
-          departments: demoStore.departments.map((d) =>
-            d.id === existingId ? { ...d, ...dept } : d
+          readings: demoStore.readings.map((r) =>
+            r.id === id
+              ? {
+                  ...r,
+                  consumptionKwh: input.consumptionKwh,
+                  ratePerKwh: input.ratePerKwh,
+                  estimatedCostInr,
+                  notes: input.notes ?? r.notes,
+                }
+              : r
           ),
         };
         setDemoStore(nextStore);
         applyDemoRoleView(nextStore, user?.role ?? 'admin');
-        notify('success', 'Demo department updated.');
-      } else {
-        const created: Department = {
-          id: Date.now(),
-          organizationId: demoStore.organization.id,
-          ...dept,
-        };
+        notify('success', 'Demo reading updated.');
+        return true;
+      }
+      try {
+        await apiFetch(`/api/readings/${id}`, { method: 'PATCH', body: JSON.stringify(input) });
+        await refreshWorkspace();
+        notify('success', 'Meter reading updated.');
+        return true;
+      } catch (err) {
+        notify('error', (err as Error).message);
+        return false;
+      }
+    },
+    [apiFetch, applyDemoRoleView, demoStore, isDemoMode, notify, refreshWorkspace, user?.role]
+  );
+
+  const deleteReading: WorkspaceContextValue['deleteReading'] = useCallback(
+    async (id) => {
+      if (isDemoMode) {
         const nextStore = {
           ...demoStore,
-          departments: [...demoStore.departments, created],
+          readings: demoStore.readings.filter((r) => r.id !== id),
         };
         setDemoStore(nextStore);
         applyDemoRoleView(nextStore, user?.role ?? 'admin');
-        notify('success', 'Demo department added.');
+        notify('success', 'Demo reading deleted.');
+        return true;
       }
-      return true;
-    }
+      try {
+        await apiFetch(`/api/readings/${id}`, { method: 'DELETE' });
+        await refreshWorkspace();
+        notify('success', 'Meter reading deleted.');
+        return true;
+      } catch (err) {
+        notify('error', (err as Error).message);
+        return false;
+      }
+    },
+    [apiFetch, applyDemoRoleView, demoStore, isDemoMode, notify, refreshWorkspace, user?.role]
+  );
 
-    try {
-      if (existingId) {
-        await apiFetch(`/api/departments/${existingId}`, {
-          method: 'PATCH',
-          body: JSON.stringify(dept),
-        });
-        notify('success', 'Department updated.');
-      } else {
-        await apiFetch('/api/departments', {
+  const importReadingsCsv: WorkspaceContextValue['importReadingsCsv'] = useCallback(
+    async (csvText) => {
+      if (isDemoMode) {
+        const existingKeys = new Set(
+          demoStore.readings.map(
+            (r) => `${r.departmentId}::${r.meterId.toUpperCase()}::${r.readingDate}`
+          )
+        );
+        const summary = parseAndValidateReadingsCsv(
+          csvText,
+          demoStore.departments,
+          existingKeys,
+          demoStore.organization.defaultRatePerKwh
+        );
+        if (summary.parsedRecords.length > 0) {
+          const added: EnergyReading[] = summary.parsedRecords.map((rec, i) => ({
+            id: Date.now() + i,
+            organizationId: demoStore.organization.id,
+            departmentId: rec.departmentId,
+            departmentName: rec.departmentName,
+            meterId: rec.meterId,
+            readingDate: rec.readingDate,
+            readingType: rec.readingType,
+            meterReadingValue: rec.meterReadingValue,
+            previousMeterReading: rec.previousMeterReading,
+            consumptionKwh: rec.consumptionKwh,
+            ratePerKwh: rec.ratePerKwh,
+            estimatedCostInr: rec.estimatedCostInr,
+            peakKwh: rec.peakKwh,
+            offPeakKwh: rec.offPeakKwh,
+          }));
+          const nextStore = {
+            ...demoStore,
+            readings: [...added, ...demoStore.readings],
+          };
+          setDemoStore(nextStore);
+          applyDemoRoleView(nextStore, user?.role ?? 'admin');
+        }
+        notify(
+          summary.importedCount > 0 ? 'success' : 'error',
+          `CSV processed: ${summary.importedCount} imported, ${summary.failedCount} failed, ${summary.duplicateCount} duplicates.`
+        );
+        return summary;
+      }
+
+      try {
+        const summary = await apiFetch<CsvImportSummary>('/api/readings/import-csv', {
           method: 'POST',
-          body: JSON.stringify(dept),
+          body: JSON.stringify({ csvText }),
         });
-        notify('success', 'Department created.');
+        await refreshWorkspace();
+        notify(
+          summary.importedCount > 0 ? 'success' : 'error',
+          `CSV imported: ${summary.importedCount} saved, ${summary.failedCount} failed, ${summary.duplicateCount} duplicates.`
+        );
+        return summary;
+      } catch (err) {
+        notify('error', (err as Error).message);
+        return null;
       }
-      await refreshWorkspace();
-      return true;
-    } catch (err) {
-      notify('error', (err as Error).message);
-      return false;
-    }
-  };
+    },
+    [apiFetch, applyDemoRoleView, demoStore, isDemoMode, notify, refreshWorkspace, user?.role]
+  );
 
-  const deleteDepartment: WorkspaceContextValue['deleteDepartment'] = async (id) => {
-    if (isDemoMode) {
-      const nextStore = {
-        ...demoStore,
-        departments: demoStore.departments.filter((d) => d.id !== id),
-        readings: demoStore.readings.filter((r) => r.departmentId !== id),
-      };
-      setDemoStore(nextStore);
-      applyDemoRoleView(nextStore, user?.role ?? 'admin');
-      notify('success', 'Demo department deleted.');
-      return true;
-    }
-    try {
-      await apiFetch(`/api/departments/${id}`, { method: 'DELETE' });
-      await refreshWorkspace();
-      notify('success', 'Department deleted.');
-      return true;
-    } catch (err) {
-      notify('error', (err as Error).message);
-      return false;
-    }
-  };
+  const saveDepartment: WorkspaceContextValue['saveDepartment'] = useCallback(
+    async (dept, existingId) => {
+      if (isDemoMode) {
+        if (existingId) {
+          const nextStore = {
+            ...demoStore,
+            departments: demoStore.departments.map((d) =>
+              d.id === existingId ? { ...d, ...dept } : d
+            ),
+          };
+          setDemoStore(nextStore);
+          applyDemoRoleView(nextStore, user?.role ?? 'admin');
+          notify('success', 'Demo department updated.');
+        } else {
+          const created: Department = {
+            id: Date.now(),
+            organizationId: demoStore.organization.id,
+            ...dept,
+          };
+          const nextStore = {
+            ...demoStore,
+            departments: [...demoStore.departments, created],
+          };
+          setDemoStore(nextStore);
+          applyDemoRoleView(nextStore, user?.role ?? 'admin');
+          notify('success', 'Demo department added.');
+        }
+        return true;
+      }
 
-  const submitWastageReport: WorkspaceContextValue['submitWastageReport'] = async (input) => {
-    if (isDemoMode) {
-      const dept = demoStore.departments.find((d) => d.id === input.departmentId);
-      const created: WastageReport = {
-        id: Date.now(),
-        organizationId: demoStore.organization.id,
-        departmentId: input.departmentId,
-        departmentName: dept?.name,
-        reportedByProfileId: user?.id ?? null,
-        reporterName: user?.fullName ?? 'Demo User',
-        location: input.location,
-        category: input.category,
-        description: input.description,
-        reportedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
-        imageDataUrl: input.imageDataUrl ?? null,
-        status: 'pending',
-      };
-      const nextStore = {
-        ...demoStore,
-        wastageReports: [created, ...demoStore.wastageReports],
-      };
-      setDemoStore(nextStore);
-      applyDemoRoleView(nextStore, user?.role ?? 'admin');
-      notify('success', 'Wastage report submitted in Demo Mode.');
-      return true;
-    }
-    try {
-      await apiFetch('/api/wastage-reports', { method: 'POST', body: JSON.stringify(input) });
-      await refreshWorkspace();
-      notify('success', 'Wastage report submitted.');
-      return true;
-    } catch (err) {
-      notify('error', (err as Error).message);
-      return false;
-    }
-  };
+      try {
+        if (existingId) {
+          await apiFetch(`/api/departments/${existingId}`, {
+            method: 'PATCH',
+            body: JSON.stringify(dept),
+          });
+          notify('success', 'Department updated.');
+        } else {
+          await apiFetch('/api/departments', {
+            method: 'POST',
+            body: JSON.stringify(dept),
+          });
+          notify('success', 'Department created.');
+        }
+        await refreshWorkspace();
+        return true;
+      } catch (err) {
+        notify('error', (err as Error).message);
+        return false;
+      }
+    },
+    [apiFetch, applyDemoRoleView, demoStore, isDemoMode, notify, refreshWorkspace, user?.role]
+  );
 
-  const updateWastageStatus: WorkspaceContextValue['updateWastageStatus'] = async (
-    id,
-    status,
-    adminNotes
-  ) => {
-    if (isDemoMode) {
-      const nextStore = {
-        ...demoStore,
-        wastageReports: demoStore.wastageReports.map((w) =>
-          w.id === id ? { ...w, status, adminNotes: adminNotes ?? w.adminNotes } : w
-        ),
-      };
-      setDemoStore(nextStore);
-      applyDemoRoleView(nextStore, user?.role ?? 'admin');
-      notify('success', `Report marked ${status.replace('_', ' ')}.`);
-      return true;
-    }
-    try {
-      await apiFetch(`/api/wastage-reports/${id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status, adminNotes }),
-      });
-      await refreshWorkspace();
-      notify('success', 'Wastage report status updated.');
-      return true;
-    } catch (err) {
-      notify('error', (err as Error).message);
-      return false;
-    }
-  };
+  const deleteDepartment: WorkspaceContextValue['deleteDepartment'] = useCallback(
+    async (id) => {
+      if (isDemoMode) {
+        const nextStore = {
+          ...demoStore,
+          departments: demoStore.departments.filter((d) => d.id !== id),
+          readings: demoStore.readings.filter((r) => r.departmentId !== id),
+        };
+        setDemoStore(nextStore);
+        applyDemoRoleView(nextStore, user?.role ?? 'admin');
+        notify('success', 'Demo department deleted.');
+        return true;
+      }
+      try {
+        await apiFetch(`/api/departments/${id}`, { method: 'DELETE' });
+        await refreshWorkspace();
+        notify('success', 'Department deleted.');
+        return true;
+      } catch (err) {
+        notify('error', (err as Error).message);
+        return false;
+      }
+    },
+    [apiFetch, applyDemoRoleView, demoStore, isDemoMode, notify, refreshWorkspace, user?.role]
+  );
 
-  const resolveAlert: WorkspaceContextValue['resolveAlert'] = async (id, resolutionNotes) => {
-    if (isDemoMode) {
-      const nextStore = {
-        ...demoStore,
-        alerts: demoStore.alerts.map((a) =>
-          a.id === id
-            ? {
-                ...a,
-                status: 'resolved' as const,
-                resolutionNotes,
-                resolvedAt: new Date().toISOString(),
-              }
-            : a
-        ),
-      };
-      setDemoStore(nextStore);
-      applyDemoRoleView(nextStore, user?.role ?? 'admin');
-      notify('success', 'Alert marked as resolved.');
-      return true;
-    }
-    try {
-      await apiFetch(`/api/alerts/${id}/resolve`, {
-        method: 'PATCH',
-        body: JSON.stringify({ resolutionNotes }),
-      });
-      await refreshWorkspace();
-      notify('success', 'Alert marked as resolved.');
-      return true;
-    } catch (err) {
-      notify('error', (err as Error).message);
-      return false;
-    }
-  };
+  const submitWastageReport: WorkspaceContextValue['submitWastageReport'] = useCallback(
+    async (input) => {
+      if (isDemoMode) {
+        const dept = demoStore.departments.find((d) => d.id === input.departmentId);
+        const created: WastageReport = {
+          id: Date.now(),
+          organizationId: demoStore.organization.id,
+          departmentId: input.departmentId,
+          departmentName: dept?.name,
+          reportedByProfileId: user?.id ?? null,
+          reporterName: user?.fullName ?? 'Demo User',
+          location: input.location,
+          category: input.category,
+          description: input.description,
+          reportedAt: formatUtcTimestamp(),
+          imageDataUrl: input.imageDataUrl ?? null,
+          status: 'pending',
+        };
+        const nextStore = {
+          ...demoStore,
+          wastageReports: [created, ...demoStore.wastageReports],
+        };
+        setDemoStore(nextStore);
+        applyDemoRoleView(nextStore, user?.role ?? 'admin');
+        notify('success', 'Wastage report submitted in Demo Mode.');
+        return true;
+      }
+      try {
+        await apiFetch('/api/wastage-reports', { method: 'POST', body: JSON.stringify(input) });
+        await refreshWorkspace();
+        notify('success', 'Wastage report submitted.');
+        return true;
+      } catch (err) {
+        notify('error', (err as Error).message);
+        return false;
+      }
+    },
+    [apiFetch, applyDemoRoleView, demoStore, isDemoMode, notify, refreshWorkspace, user?.fullName, user?.id, user?.role]
+  );
 
-  const runAiAnalysis: WorkspaceContextValue['runAiAnalysis'] = async () => {
+  const updateWastageStatus: WorkspaceContextValue['updateWastageStatus'] = useCallback(
+    async (id, status, adminNotes) => {
+      if (isDemoMode) {
+        const nextStore = {
+          ...demoStore,
+          wastageReports: demoStore.wastageReports.map((w) =>
+            w.id === id ? { ...w, status, adminNotes: adminNotes ?? w.adminNotes } : w
+          ),
+        };
+        setDemoStore(nextStore);
+        applyDemoRoleView(nextStore, user?.role ?? 'admin');
+        notify('success', `Report marked ${status.replace('_', ' ')}.`);
+        return true;
+      }
+      try {
+        await apiFetch(`/api/wastage-reports/${id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ status, adminNotes }),
+        });
+        await refreshWorkspace();
+        notify('success', 'Wastage report status updated.');
+        return true;
+      } catch (err) {
+        notify('error', (err as Error).message);
+        return false;
+      }
+    },
+    [apiFetch, applyDemoRoleView, demoStore, isDemoMode, notify, refreshWorkspace, user?.role]
+  );
+
+  const resolveAlert: WorkspaceContextValue['resolveAlert'] = useCallback(
+    async (id, resolutionNotes) => {
+      if (isDemoMode) {
+        const nextStore = {
+          ...demoStore,
+          alerts: demoStore.alerts.map((a) =>
+            a.id === id
+              ? {
+                  ...a,
+                  status: 'resolved' as const,
+                  resolutionNotes,
+                  resolvedAt: new Date().toISOString(),
+                }
+              : a
+          ),
+        };
+        setDemoStore(nextStore);
+        applyDemoRoleView(nextStore, user?.role ?? 'admin');
+        notify('success', 'Alert marked as resolved.');
+        return true;
+      }
+      try {
+        await apiFetch(`/api/alerts/${id}/resolve`, {
+          method: 'PATCH',
+          body: JSON.stringify({ resolutionNotes }),
+        });
+        await refreshWorkspace();
+        notify('success', 'Alert marked as resolved.');
+        return true;
+      } catch (err) {
+        notify('error', (err as Error).message);
+        return false;
+      }
+    },
+    [apiFetch, applyDemoRoleView, demoStore, isDemoMode, notify, refreshWorkspace, user?.role]
+  );
+
+  const runAiAnalysis: WorkspaceContextValue['runAiAnalysis'] = useCallback(async () => {
     if (isDemoMode) {
       try {
-        const res = await apiFetch('/api/demo/analyze', {
+        const res = await apiFetch<{
+          engine: string;
+          analyzedAt: string;
+          fallbackReason?: string | null;
+          recommendations?: AIRecommendation[];
+        }>('/api/demo/analyze', {
           method: 'POST',
           body: JSON.stringify({
             organization: demoStore.organization,
@@ -900,14 +936,12 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             wastageReports: demoStore.wastageReports,
           }),
         });
-        const mapped: AIRecommendation[] = (res.recommendations ?? []).map(
-          (r: AIRecommendation, idx: number) => ({
-            ...r,
-            id: idx + 1,
-            organizationId: demoStore.organization.id,
-            analyzedAt: res.analyzedAt,
-          })
-        );
+        const mapped: AIRecommendation[] = (res.recommendations ?? []).map((r, idx) => ({
+          ...r,
+          id: idx + 1,
+          organizationId: demoStore.organization.id,
+          analyzedAt: res.analyzedAt,
+        }));
         const nextStore = { ...demoStore, recommendations: mapped };
         setDemoStore(nextStore);
         applyDemoRoleView(nextStore, user?.role ?? 'admin');
@@ -938,12 +972,20 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const nextStore = { ...demoStore, recommendations: mapped };
         setDemoStore(nextStore);
         applyDemoRoleView(nextStore, user?.role ?? 'admin');
-        return { engine: 'rule_based', analyzedAt: now, fallbackReason: 'Offline rule-based analysis executed.' };
+        return {
+          engine: 'rule_based',
+          analyzedAt: now,
+          fallbackReason: 'Offline rule-based analysis executed.',
+        };
       }
     }
 
     try {
-      const res = await apiFetch('/api/ai/analyze', { method: 'POST' });
+      const res = await apiFetch<{
+        engine: string;
+        analyzedAt: string;
+        fallbackReason?: string | null;
+      }>('/api/ai/analyze', { method: 'POST' });
       await refreshWorkspace();
       notify(
         'success',
@@ -958,180 +1000,234 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       notify('error', (err as Error).message);
       return null;
     }
-  };
+  }, [apiFetch, applyDemoRoleView, demoStore, isDemoMode, notify, refreshWorkspace, user?.role]);
 
-  const updateOrganizationSettings: WorkspaceContextValue['updateOrganizationSettings'] = async (
-    patch
-  ) => {
-    if (isDemoMode) {
-      const nextStore = {
-        ...demoStore,
-        organization: { ...demoStore.organization, ...patch },
-      };
-      setDemoStore(nextStore);
-      applyDemoRoleView(nextStore, user?.role ?? 'admin');
-      notify('success', 'Demo organization settings updated.');
-      return true;
-    }
-    try {
-      await apiFetch('/api/organization', { method: 'PATCH', body: JSON.stringify(patch) });
-      await refreshWorkspace();
-      notify('success', 'Organization settings saved.');
-      return true;
-    } catch (err) {
-      notify('error', (err as Error).message);
-      return false;
-    }
-  };
+  const updateOrganizationSettings: WorkspaceContextValue['updateOrganizationSettings'] = useCallback(
+    async (patch) => {
+      if (isDemoMode) {
+        const nextStore = {
+          ...demoStore,
+          organization: { ...demoStore.organization, ...patch },
+        };
+        setDemoStore(nextStore);
+        applyDemoRoleView(nextStore, user?.role ?? 'admin');
+        notify('success', 'Demo organization settings updated.');
+        return true;
+      }
+      try {
+        await apiFetch('/api/organization', { method: 'PATCH', body: JSON.stringify(patch) });
+        await refreshWorkspace();
+        notify('success', 'Organization settings saved.');
+        return true;
+      } catch (err) {
+        notify('error', (err as Error).message);
+        return false;
+      }
+    },
+    [apiFetch, applyDemoRoleView, demoStore, isDemoMode, notify, refreshWorkspace, user?.role]
+  );
 
-  const addElectricityRate: WorkspaceContextValue['addElectricityRate'] = async (input) => {
-    if (isDemoMode) {
-      const nextRate: ElectricityRate = {
-        id: Date.now(),
-        organizationId: demoStore.organization.id,
-        name: input.name,
-        ratePerKwh: input.ratePerKwh,
-        fixedChargeInr: input.fixedChargeInr,
-        peakMultiplier: 1.2,
-        offPeakMultiplier: 0.85,
-        effectiveFrom: input.effectiveFrom,
-        isActive: true,
-      };
-      const nextStore = {
-        ...demoStore,
-        organization: {
-          ...demoStore.organization,
-          defaultRatePerKwh: input.ratePerKwh,
-          fixedMonthlyChargeInr: input.fixedChargeInr,
-        },
-        rates: [nextRate, ...demoStore.rates.map((r) => ({ ...r, isActive: false }))],
-      };
-      setDemoStore(nextStore);
-      applyDemoRoleView(nextStore, user?.role ?? 'admin');
-      notify('success', 'Tariff updated in Demo Mode.');
-      return true;
-    }
-    try {
-      await apiFetch('/api/rates', { method: 'POST', body: JSON.stringify(input) });
-      await refreshWorkspace();
-      notify('success', 'Electricity rate configured.');
-      return true;
-    } catch (err) {
-      notify('error', (err as Error).message);
-      return false;
-    }
-  };
+  const addElectricityRate: WorkspaceContextValue['addElectricityRate'] = useCallback(
+    async (input) => {
+      if (isDemoMode) {
+        const nextRate: ElectricityRate = {
+          id: Date.now(),
+          organizationId: demoStore.organization.id,
+          name: input.name,
+          ratePerKwh: input.ratePerKwh,
+          fixedChargeInr: input.fixedChargeInr,
+          peakMultiplier: 1.2,
+          offPeakMultiplier: 0.85,
+          effectiveFrom: input.effectiveFrom,
+          isActive: true,
+        };
+        const nextStore = {
+          ...demoStore,
+          organization: {
+            ...demoStore.organization,
+            defaultRatePerKwh: input.ratePerKwh,
+            fixedMonthlyChargeInr: input.fixedChargeInr,
+          },
+          rates: [nextRate, ...demoStore.rates.map((r) => ({ ...r, isActive: false }))],
+        };
+        setDemoStore(nextStore);
+        applyDemoRoleView(nextStore, user?.role ?? 'admin');
+        notify('success', 'Tariff updated in Demo Mode.');
+        return true;
+      }
+      try {
+        await apiFetch('/api/rates', { method: 'POST', body: JSON.stringify(input) });
+        await refreshWorkspace();
+        notify('success', 'Electricity rate configured.');
+        return true;
+      } catch (err) {
+        notify('error', (err as Error).message);
+        return false;
+      }
+    },
+    [apiFetch, applyDemoRoleView, demoStore, isDemoMode, notify, refreshWorkspace, user?.role]
+  );
 
-  const createEnergyGoal: WorkspaceContextValue['createEnergyGoal'] = async (input) => {
-    if (isDemoMode) {
-      const created: EnergyGoal = {
-        id: Date.now(),
-        organizationId: demoStore.organization.id,
-        ...input,
-        status: 'active',
-      };
-      const nextStore = { ...demoStore, goals: [created, ...demoStore.goals] };
-      setDemoStore(nextStore);
-      applyDemoRoleView(nextStore, user?.role ?? 'admin');
-      notify('success', 'Energy reduction goal added.');
-      return true;
-    }
-    try {
-      await apiFetch('/api/goals', { method: 'POST', body: JSON.stringify(input) });
-      await refreshWorkspace();
-      notify('success', 'Energy goal saved.');
-      return true;
-    } catch (err) {
-      notify('error', (err as Error).message);
-      return false;
-    }
-  };
+  const createEnergyGoal: WorkspaceContextValue['createEnergyGoal'] = useCallback(
+    async (input) => {
+      if (isDemoMode) {
+        const created: EnergyGoal = {
+          id: Date.now(),
+          organizationId: demoStore.organization.id,
+          ...input,
+          status: 'active',
+        };
+        const nextStore = { ...demoStore, goals: [created, ...demoStore.goals] };
+        setDemoStore(nextStore);
+        applyDemoRoleView(nextStore, user?.role ?? 'admin');
+        notify('success', 'Energy reduction goal added.');
+        return true;
+      }
+      try {
+        await apiFetch('/api/goals', { method: 'POST', body: JSON.stringify(input) });
+        await refreshWorkspace();
+        notify('success', 'Energy goal saved.');
+        return true;
+      } catch (err) {
+        notify('error', (err as Error).message);
+        return false;
+      }
+    },
+    [apiFetch, applyDemoRoleView, demoStore, isDemoMode, notify, refreshWorkspace, user?.role]
+  );
 
-  const createUserByAdmin: WorkspaceContextValue['createUserByAdmin'] = async (input) => {
-    if (isDemoMode) {
-      notify('info', 'User creation is simulated in Demo Mode; sign in with an organization account to persist users.');
-      return false;
-    }
-    try {
-      await apiFetch('/api/users', { method: 'POST', body: JSON.stringify(input) });
-      await refreshWorkspace();
-      notify('success', `User ${input.email} created.`);
-      return true;
-    } catch (err) {
-      notify('error', (err as Error).message);
-      return false;
-    }
-  };
+  const createUserByAdmin: WorkspaceContextValue['createUserByAdmin'] = useCallback(
+    async (input) => {
+      if (isDemoMode) {
+        notify('info', 'User creation is simulated in Demo Mode; sign in with an organization account to persist users.');
+        return false;
+      }
+      try {
+        await apiFetch('/api/users', { method: 'POST', body: JSON.stringify(input) });
+        await refreshWorkspace();
+        notify('success', `User ${input.email} created.`);
+        return true;
+      } catch (err) {
+        notify('error', (err as Error).message);
+        return false;
+      }
+    },
+    [apiFetch, isDemoMode, notify, refreshWorkspace]
+  );
 
-  const updateUserByAdmin: WorkspaceContextValue['updateUserByAdmin'] = async (id, patch) => {
-    if (isDemoMode) {
-      notify('info', 'Switch Demo Roles from the header switcher to preview role permissions.');
-      return false;
-    }
-    try {
-      await apiFetch(`/api/users/${id}`, { method: 'PATCH', body: JSON.stringify(patch) });
-      await refreshWorkspace();
-      notify('success', 'User permissions updated.');
-      return true;
-    } catch (err) {
-      notify('error', (err as Error).message);
-      return false;
-    }
-  };
+  const updateUserByAdmin: WorkspaceContextValue['updateUserByAdmin'] = useCallback(
+    async (id, patch) => {
+      if (isDemoMode) {
+        notify('info', 'Switch Demo Roles from the header switcher to preview role permissions.');
+        return false;
+      }
+      try {
+        await apiFetch(`/api/users/${id}`, { method: 'PATCH', body: JSON.stringify(patch) });
+        await refreshWorkspace();
+        notify('success', 'User permissions updated.');
+        return true;
+      } catch (err) {
+        notify('error', (err as Error).message);
+        return false;
+      }
+    },
+    [apiFetch, isDemoMode, notify, refreshWorkspace]
+  );
 
   const performances = useMemo(
     () => departments.map((d) => calculateDepartmentPerformance(d, readings)),
     [departments, readings]
   );
 
-  return (
-    <WorkspaceContext.Provider
-      value={{
-        page,
-        setPage,
-        isDemoMode,
-        loading,
-        user,
-        organization,
-        departments,
-        readings,
-        rates,
-        alerts,
-        wastageReports,
-        recommendations,
-        goals,
-        users,
-        auditLogs,
-        performances,
-        toasts,
-        dismissToast,
-        notify,
-        enterDemoMode,
-        switchDemoRole,
-        exitDemoMode,
-        loginWithEmail,
-        registerWithEmail,
-        loginWithGoogle,
-        logout,
-        refreshWorkspace,
-        addReading,
-        updateReading,
-        deleteReading,
-        importReadingsCsv,
-        saveDepartment,
-        deleteDepartment,
-        submitWastageReport,
-        updateWastageStatus,
-        resolveAlert,
-        runAiAnalysis,
-        updateOrganizationSettings,
-        addElectricityRate,
-        createEnergyGoal,
-        createUserByAdmin,
-        updateUserByAdmin,
-      }}
-    >
-      {children}
-    </WorkspaceContext.Provider>
+  const value = useMemo<WorkspaceContextValue>(
+    () => ({
+      page,
+      setPage,
+      isDemoMode,
+      loading,
+      user,
+      organization,
+      departments,
+      readings,
+      rates,
+      alerts,
+      wastageReports,
+      recommendations,
+      goals,
+      users,
+      auditLogs,
+      performances,
+      toasts,
+      dismissToast,
+      notify,
+      enterDemoMode,
+      switchDemoRole,
+      exitDemoMode,
+      loginWithEmail,
+      registerWithEmail,
+      loginWithGoogle,
+      logout,
+      refreshWorkspace,
+      addReading,
+      updateReading,
+      deleteReading,
+      importReadingsCsv,
+      saveDepartment,
+      deleteDepartment,
+      submitWastageReport,
+      updateWastageStatus,
+      resolveAlert,
+      runAiAnalysis,
+      updateOrganizationSettings,
+      addElectricityRate,
+      createEnergyGoal,
+      createUserByAdmin,
+      updateUserByAdmin,
+    }),
+    [
+      page,
+      isDemoMode,
+      loading,
+      user,
+      organization,
+      departments,
+      readings,
+      rates,
+      alerts,
+      wastageReports,
+      recommendations,
+      goals,
+      users,
+      auditLogs,
+      performances,
+      toasts,
+      dismissToast,
+      notify,
+      enterDemoMode,
+      switchDemoRole,
+      exitDemoMode,
+      loginWithEmail,
+      registerWithEmail,
+      loginWithGoogle,
+      logout,
+      refreshWorkspace,
+      addReading,
+      updateReading,
+      deleteReading,
+      importReadingsCsv,
+      saveDepartment,
+      deleteDepartment,
+      submitWastageReport,
+      updateWastageStatus,
+      resolveAlert,
+      runAiAnalysis,
+      updateOrganizationSettings,
+      addElectricityRate,
+      createEnergyGoal,
+      createUserByAdmin,
+      updateUserByAdmin,
+    ]
   );
+
+  return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>;
 };

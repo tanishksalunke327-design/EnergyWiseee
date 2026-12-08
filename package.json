@@ -1,5 +1,5 @@
 {
-  "name": "react-example",
+  "name": "energywise",
   "private": true,
   "version": "0.0.0",
   "type": "module",
@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/lib/*.test.ts"
+    "test": "tsx --test src/lib/*.test.ts src/server/*.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.8.0",
@@ -29,7 +29,6 @@
     "helmet": "^8.3.0",
     "jspdf": "^4.2.1",
     "lucide-react": "^0.546.0",
-    "motion": "^12.23.24",
     "pg": "^8.23.1",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",

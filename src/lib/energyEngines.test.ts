@@ -10,7 +10,7 @@ import {
 import { generateEnergyForecast } from './forecasting';
 import { detectEnergyAlerts } from './alertsEngine';
 import { generateSafeCsv, parseAndValidateReadingsCsv, sanitizeCsvCell } from './csvUtils';
-import { runRuleBasedAnalysis } from './aiAnalyzer';
+import { buildGroundedDataSummary, runRuleBasedAnalysis } from './aiAnalyzer';
 import type { Department, EnergyReading, Organization, WastageReport } from './types';
 
 const sampleOrg: Organization = {
@@ -74,6 +74,14 @@ test('calculateReadingConsumption handles interval and cumulative meters accurat
     previousMeterReading: 1450,
   });
   assert.equal(invalidCumulative.valid, false);
+
+  const zeroDeltaCumulative = calculateReadingConsumption({
+    readingType: 'cumulative',
+    currentMeterReading: 1450,
+    previousMeterReading: 1450,
+  });
+  assert.equal(zeroDeltaCumulative.valid, true);
+  assert.equal(zeroDeltaCumulative.consumptionKwh, 0);
 
   const negativeInterval = calculateReadingConsumption({
     readingType: 'interval',
@@ -144,7 +152,7 @@ test('calculateDepartmentPerformance normalizes efficiency fairly rather than ra
   assert.ok(perf.efficiencyMethodology.includes('sq ft'));
 });
 
-test('generateEnergyForecast flags insufficient history and prevents negative predictions', () => {
+test('generateEnergyForecast flags insufficient history, winsorizes extreme outliers, and avoids negatives', () => {
   const emptyForecast = generateEnergyForecast([], 8.5);
   assert.equal(emptyForecast.insufficientData, true);
   assert.equal(emptyForecast.nextWeekKwh, 0);
@@ -179,19 +187,21 @@ test('generateEnergyForecast flags insufficient history and prevents negative pr
     readingType: 'interval',
     meterReadingValue: null,
     previousMeterReading: null,
-    consumptionKwh: 100 + (idx % 7),
+    consumptionKwh: idx === 10 ? 5000 : 100 + (idx % 7), // single huge 50x spike outlier
     ratePerKwh: 8.5,
-    estimatedCostInr: (100 + (idx % 7)) * 8.5,
+    estimatedCostInr: (idx === 10 ? 5000 : 100 + (idx % 7)) * 8.5,
     peakKwh: 60,
     offPeakKwh: 40,
   }));
   const goodForecast = generateEnergyForecast(fullReadings, 8.5);
   assert.equal(goodForecast.insufficientData, false);
   assert.ok(goodForecast.nextWeekKwh > 600);
+  // Winsorization keeps 7-day projection bounded near normal regime (~700-1400 kWh), not blown up by 5000 outlier
+  assert.ok(goodForecast.nextWeekKwh < 2000);
   assert.ok(goodForecast.series.every((pt) => (pt.predictedKwh ?? 0) >= 0));
 });
 
-test('detectEnergyAlerts avoids false critical spikes on sparse data and catches real spikes', () => {
+test('detectEnergyAlerts avoids false critical spikes on sparse data, catches real spikes, and detects wastage clusters', () => {
   const sparse: EnergyReading[] = [
     {
       id: 1,
@@ -210,7 +220,6 @@ test('detectEnergyAlerts avoids false critical spikes on sparse data and catches
     },
   ];
   const sparseAlerts = detectEnergyAlerts([sampleDepts[0]], sparse, [], 25);
-  // Threshold breach is warning, NOT critical on sparse data, and no spike alert
   assert.equal(sparseAlerts.some((a) => a.category === 'spike'), false);
   assert.equal(sparseAlerts.some((a) => a.severity === 'critical'), false);
 
@@ -246,8 +255,21 @@ test('detectEnergyAlerts avoids false critical spikes on sparse data and catches
       offPeakKwh: 75,
     },
   ];
-  const realAlerts = detectEnergyAlerts([sampleDepts[0]], spikeReadings, [], 25);
+  const clusteredWastage: WastageReport[] = [1, 2, 3].map((i) => ({
+    id: i,
+    organizationId: 1,
+    departmentId: 1,
+    location: `Room ${i}`,
+    category: 'lights',
+    description: 'Lights left running',
+    reportedAt: `2026-11-0${i} 19:00`,
+    status: 'pending',
+  }));
+  const realAlerts = detectEnergyAlerts([sampleDepts[0], sampleDepts[1]], spikeReadings, clusteredWastage, 25);
   assert.equal(realAlerts.some((a) => a.category === 'spike' && a.severity === 'critical'), true);
+  assert.equal(realAlerts.some((a) => a.category === 'wastage_pattern'), true);
+  const keys = realAlerts.map((a) => a.eventKey);
+  assert.equal(new Set(keys).size, keys.length);
 });
 
 test('CSV import validates rows, rejects negative/duplicate/invalid dates, and sanitizes formula injection', () => {
@@ -271,7 +293,7 @@ test('CSV import validates rows, rejects negative/duplicate/invalid dates, and s
   assert.ok(safeCsv.includes("'+SUM(A1:A2)"));
 });
 
-test('runRuleBasedAnalysis reports insufficient data honestly and returns grounded insights when ready', () => {
+test('runRuleBasedAnalysis and buildGroundedDataSummary produce bounded, grounded outputs', () => {
   const emptyRecs = runRuleBasedAnalysis(sampleOrg, sampleDepts, [], [], []);
   assert.equal(emptyRecs.length, 1);
   assert.ok(emptyRecs[0].problemDetected.includes('Insufficient historical data'));
@@ -291,20 +313,22 @@ test('runRuleBasedAnalysis reports insufficient data honestly and returns ground
     peakKwh: 95,
     offPeakKwh: 55,
   }));
-  const reports: WastageReport[] = [
-    {
-      id: 1,
-      organizationId: 1,
-      departmentId: 1,
-      location: 'Lab 1',
-      category: 'lights',
-      description: 'Lights left on',
-      reportedAt: '2026-10-14 20:00',
-      status: 'pending',
-    },
-  ];
+  const reports: WastageReport[] = Array.from({ length: 15 }, (_, idx) => ({
+    id: idx + 1,
+    organizationId: 1,
+    departmentId: 1,
+    location: `Lab ${idx + 1}`,
+    category: 'lights',
+    description: 'Lights left on',
+    reportedAt: '2026-10-14 20:00',
+    status: 'pending',
+  }));
   const recs = runRuleBasedAnalysis(sampleOrg, sampleDepts, readings, [], reports);
   assert.ok(recs.length >= 1);
   assert.equal(recs[0].engine, 'rule_based');
   assert.ok(recs[0].evidenceFromData.includes('kWh'));
+
+  const summary = buildGroundedDataSummary(sampleOrg, sampleDepts, readings, [], reports);
+  assert.equal(summary.recordedDaysCount, 14);
+  assert.equal(summary.openWastageReports.length, 10);
 });

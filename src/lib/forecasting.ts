@@ -1,15 +1,5 @@
+import { addDaysIso, getDayOfWeekUtc } from './dateUtils';
 import type { EnergyReading, ForecastPoint, ForecastResult } from './types';
-
-function addDaysIso(isoDate: string, days: number): string {
-  const [y, m, d] = isoDate.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d + days));
-  return dt.toISOString().slice(0, 10);
-}
-
-function getDayOfWeekUtc(isoDate: string): number {
-  const [y, m, d] = isoDate.split('-').map(Number);
-  return new Date(Date.UTC(y, m - 1, d)).getUTCDay();
-}
 
 /**
  * Transparent statistical energy forecasting engine.

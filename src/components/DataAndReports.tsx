@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Download, Edit2, FileSpreadsheet, FileText, Plus, Trash2, Upload } from 'lucide-react';
+import { Download, Edit2, FileSpreadsheet, FileText, Plus, Search, Trash2, Upload } from 'lucide-react';
 import {
   Bar,
   BarChart,
@@ -10,7 +10,9 @@ import {
   YAxis,
 } from 'recharts';
 import { useWorkspace } from '../context/WorkspaceContext';
+import { useDebounce } from '../hooks/useDebounce';
 import { generateSafeCsv } from '../lib/csvUtils';
+import { addDaysIso, todayIsoDate } from '../lib/dateUtils';
 import {
   calculateDepartmentPerformance,
   formatINR,
@@ -18,6 +20,7 @@ import {
 } from '../lib/energyCalculations';
 import { exportReportCsv, exportReportPdf, type ReportKind } from '../lib/reportGenerator';
 import type { CsvImportSummary, EnergyReading, ReadingType } from '../lib/types';
+import { ConfirmDialog, DepartmentSelect } from './ui/SharedWidgets';
 
 export const DataManagementView: React.FC = () => {
   const {
@@ -37,7 +40,7 @@ export const DataManagementView: React.FC = () => {
   // Manual Reading State
   const [deptId, setDeptId] = useState<number>(() => user?.departmentId ?? departments[0]?.id ?? 0);
   const [meterId, setMeterId] = useState('MTR-01');
-  const [readingDate, setReadingDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [readingDate, setReadingDate] = useState(() => todayIsoDate());
   const [readingType, setReadingType] = useState<ReadingType>('interval');
   const [consumptionKwh, setConsumptionKwh] = useState('');
   const [currentMeter, setCurrentMeter] = useState('');
@@ -54,6 +57,8 @@ export const DataManagementView: React.FC = () => {
   const [filterDept, setFilterDept] = useState<number | 'all'>('all');
   const [filterStart, setFilterStart] = useState('');
   const [filterEnd, setFilterEnd] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const debouncedSearch = useDebounce(searchQuery.trim().toLowerCase(), 200);
   const [pageIdx, setPageIdx] = useState(0);
   const pageSize = 15;
 
@@ -68,9 +73,13 @@ export const DataManagementView: React.FC = () => {
       if (filterDept !== 'all' && r.departmentId !== filterDept) return false;
       if (filterStart && r.readingDate < filterStart) return false;
       if (filterEnd && r.readingDate > filterEnd) return false;
+      if (debouncedSearch) {
+        const haystack = `${r.meterId} ${r.departmentName ?? ''} ${r.readingDate} ${r.notes ?? ''}`.toLowerCase();
+        if (!haystack.includes(debouncedSearch)) return false;
+      }
       return true;
     });
-  }, [readings, filterDept, filterStart, filterEnd]);
+  }, [readings, filterDept, filterStart, filterEnd, debouncedSearch]);
 
   const totalPages = Math.max(1, Math.ceil(filteredReadings.length / pageSize));
   const pagedReadings = filteredReadings.slice(pageIdx * pageSize, (pageIdx + 1) * pageSize);
@@ -127,7 +136,7 @@ export const DataManagementView: React.FC = () => {
     const csv = generateSafeCsv(
       ['Department Name', 'Meter ID', 'Reading Date', 'Consumption in kWh', 'Electricity Rate'],
       [
-        [deptName, 'MTR-01', new Date().toISOString().slice(0, 10), '145.5', String(organization?.defaultRatePerKwh ?? 8.5)],
+        [deptName, 'MTR-01', todayIsoDate(), '145.5', String(organization?.defaultRatePerKwh ?? 8.5)],
       ]
     );
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -161,19 +170,16 @@ export const DataManagementView: React.FC = () => {
               <label htmlFor="dm-dept" className="block font-medium text-slate-700 mb-1">
                 Department
               </label>
-              <select
+              <DepartmentSelect
                 id="dm-dept"
+                ariaLabel="Department"
+                departments={departments}
+                includeAll={false}
                 disabled={user?.role !== 'admin'}
                 value={user?.role === 'admin' ? deptId || departments[0]?.id || '' : user?.departmentId ?? ''}
-                onChange={(e) => setDeptId(Number(e.target.value))}
+                onChange={(v) => setDeptId(Number(v))}
                 className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white disabled:bg-slate-100"
-              >
-                {departments.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.name}
-                  </option>
-                ))}
-              </select>
+              />
             </div>
 
             <div>
@@ -404,23 +410,31 @@ export const DataManagementView: React.FC = () => {
             Historical Readings ({filteredReadings.length})
           </h3>
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            {departments.length > 1 && (
-              <select
-                aria-label="Filter readings by department"
-                value={filterDept}
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+              <input
+                type="search"
+                aria-label="Search readings by meter or department"
+                placeholder="Search meter or note..."
+                value={searchQuery}
                 onChange={(e) => {
-                  setFilterDept(e.target.value === 'all' ? 'all' : Number(e.target.value));
+                  setSearchQuery(e.target.value);
+                  setPageIdx(0);
+                }}
+                className="pl-8 pr-2.5 py-1.5 border border-slate-300 rounded-lg bg-white w-44 sm:w-52"
+              />
+            </div>
+            {departments.length > 1 && (
+              <DepartmentSelect
+                ariaLabel="Filter readings by department"
+                departments={departments}
+                value={filterDept}
+                onChange={(v) => {
+                  setFilterDept(v === 'all' ? 'all' : Number(v));
                   setPageIdx(0);
                 }}
                 className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
-              >
-                <option value="all">All Departments</option>
-                {departments.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.name}
-                  </option>
-                ))}
-              </select>
+              />
             )}
             <input
               type="date"
@@ -601,39 +615,17 @@ export const DataManagementView: React.FC = () => {
       )}
 
       {/* Delete Reading Confirm */}
-      {confirmDeleteId !== null && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
-        >
-          <div className="bg-white border border-slate-200 rounded-xl max-w-sm w-full p-6">
-            <h3 className="font-display text-base font-bold text-slate-950">Delete reading?</h3>
-            <p className="text-xs text-slate-600 mt-2">
-              This meter record will be permanently removed from analytics and billing calculations.
-            </p>
-            <div className="mt-5 flex justify-end gap-3">
-              <button
-                type="button"
-                onClick={() => setConfirmDeleteId(null)}
-                className="px-3.5 py-1.5 text-xs bg-slate-100 text-slate-700 rounded-lg cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  await deleteReading(confirmDeleteId);
-                  setConfirmDeleteId(null);
-                }}
-                className="px-3.5 py-1.5 text-xs font-semibold bg-red-700 text-white rounded-lg cursor-pointer"
-              >
-                Delete
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ConfirmDialog
+        open={confirmDeleteId !== null}
+        title="Delete reading?"
+        description="This meter record will be permanently removed from analytics and billing calculations."
+        onCancel={() => setConfirmDeleteId(null)}
+        onConfirm={async () => {
+          if (confirmDeleteId === null) return;
+          await deleteReading(confirmDeleteId);
+          setConfirmDeleteId(null);
+        }}
+      />
     </div>
   );
 };
@@ -651,19 +643,18 @@ export const ReportsView: React.FC = () => {
 
   const [kind, setKind] = useState<ReportKind>('monthly');
   const [selectedDept, setSelectedDept] = useState<number | 'all'>('all');
+  const [exportingPdf, setExportingPdf] = useState(false);
 
   const reportWindow = useMemo(() => {
     const sorted = Array.from(new Set(readings.map((r) => r.readingDate))).sort();
-    const endDate = sorted[sorted.length - 1] ?? new Date().toISOString().slice(0, 10);
+    const endDate = sorted[sorted.length - 1] ?? todayIsoDate();
     let days = 30;
     if (kind === 'daily') days = 1;
     if (kind === 'weekly') days = 7;
 
-    const dt = new Date(`${endDate}T00:00:00Z`);
-    dt.setUTCDate(dt.getUTCDate() - days + 1);
     const startDate =
       kind === 'daily' || kind === 'weekly' || kind === 'monthly'
-        ? dt.toISOString().slice(0, 10)
+        ? addDaysIso(endDate, -(days - 1))
         : sorted[0] ?? endDate;
 
     const filteredReadings = readings.filter((r) => {
@@ -705,21 +696,28 @@ export const ReportsView: React.FC = () => {
   const totalCost = reportWindow.filteredReadings.reduce((s, r) => s + r.estimatedCostInr, 0);
   const totalSaved = reportWindow.performances.reduce((s, p) => s + p.energySavedKwh, 0);
 
-  const handleExportPdf = () => {
-    if (!organization) return;
-    exportReportPdf({
-      kind,
-      organization,
-      periodLabel: `${reportWindow.startDate} to ${reportWindow.endDate}`,
-      startDate: reportWindow.startDate,
-      endDate: reportWindow.endDate,
-      readings: reportWindow.filteredReadings,
-      performances: reportWindow.performances,
-      recommendations: reportWindow.scopedRecs,
-      alerts: reportWindow.scopedAlerts,
-      isDemoMode,
-    });
-    notify('success', 'PDF report exported.');
+  const handleExportPdf = async () => {
+    if (!organization || exportingPdf) return;
+    setExportingPdf(true);
+    try {
+      await exportReportPdf({
+        kind,
+        organization,
+        periodLabel: `${reportWindow.startDate} to ${reportWindow.endDate}`,
+        startDate: reportWindow.startDate,
+        endDate: reportWindow.endDate,
+        readings: reportWindow.filteredReadings,
+        performances: reportWindow.performances,
+        recommendations: reportWindow.scopedRecs,
+        alerts: reportWindow.scopedAlerts,
+        isDemoMode,
+      });
+      notify('success', 'PDF report exported.');
+    } catch (err) {
+      notify('error', (err as Error).message || 'Failed to generate PDF report.');
+    } finally {
+      setExportingPdf(false);
+    }
   };
 
   const handleExportCsv = () => {
@@ -763,11 +761,12 @@ export const ReportsView: React.FC = () => {
           </button>
           <button
             type="button"
-            onClick={handleExportPdf}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-emerald-900 hover:bg-emerald-800 text-white rounded-lg cursor-pointer"
+            disabled={exportingPdf}
+            onClick={() => void handleExportPdf()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-emerald-900 hover:bg-emerald-800 disabled:opacity-60 text-white rounded-lg cursor-pointer"
           >
             <FileText className="w-4 h-4" aria-hidden="true" />
-            Export PDF Report
+            {exportingPdf ? 'Generating PDF...' : 'Export PDF Report'}
           </button>
         </div>
       </div>
@@ -799,21 +798,13 @@ export const ReportsView: React.FC = () => {
         </div>
 
         {departments.length > 1 && (
-          <select
-            aria-label="Scope report to department"
+          <DepartmentSelect
+            ariaLabel="Scope report to department"
+            departments={departments}
             value={selectedDept}
-            onChange={(e) =>
-              setSelectedDept(e.target.value === 'all' ? 'all' : Number(e.target.value))
-            }
+            onChange={(v) => setSelectedDept(v === 'all' ? 'all' : Number(v))}
             className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
-          >
-            <option value="all">All Departments</option>
-            {departments.map((d) => (
-              <option key={d.id} value={d.id}>
-                {d.name}
-              </option>
-            ))}
-          </select>
+          />
         )}
       </div>
 

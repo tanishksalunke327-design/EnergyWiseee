@@ -1,18 +1,54 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import { X } from 'lucide-react';
-import { AIAnalyzerView, WhatIfSimulatorView } from './components/AIAnalyzerAndSimulator';
-import { EnergyAnalyticsView, EnergyPredictionView } from './components/AnalyticsAndPrediction';
-import { LoginPage, RegisterPage } from './components/AuthPages';
-import { DashboardView } from './components/DashboardView';
-import { DataManagementView, ReportsView } from './components/DataAndReports';
-import {
-  DepartmentComparisonView,
-  WastageReportingView,
-} from './components/DepartmentsAndWastage';
 import { LandingPage } from './components/LandingPage';
 import { SidebarLayout } from './components/SidebarLayout';
-import { SettingsView, UserManagementView } from './components/UsersAndSettings';
 import { WorkspaceProvider, useWorkspace } from './context/WorkspaceContext';
+
+const LoginPage = lazy(() =>
+  import('./components/AuthPages').then((m) => ({ default: m.LoginPage }))
+);
+const RegisterPage = lazy(() =>
+  import('./components/AuthPages').then((m) => ({ default: m.RegisterPage }))
+);
+const DashboardView = lazy(() =>
+  import('./components/DashboardView').then((m) => ({ default: m.DashboardView }))
+);
+const EnergyAnalyticsView = lazy(() =>
+  import('./components/AnalyticsAndPrediction').then((m) => ({ default: m.EnergyAnalyticsView }))
+);
+const EnergyPredictionView = lazy(() =>
+  import('./components/AnalyticsAndPrediction').then((m) => ({ default: m.EnergyPredictionView }))
+);
+const AIAnalyzerView = lazy(() =>
+  import('./components/AIAnalyzerAndSimulator').then((m) => ({ default: m.AIAnalyzerView }))
+);
+const WhatIfSimulatorView = lazy(() =>
+  import('./components/AIAnalyzerAndSimulator').then((m) => ({ default: m.WhatIfSimulatorView }))
+);
+const DepartmentComparisonView = lazy(() =>
+  import('./components/DepartmentsAndWastage').then((m) => ({
+    default: m.DepartmentComparisonView,
+  }))
+);
+const WastageReportingView = lazy(() =>
+  import('./components/DepartmentsAndWastage').then((m) => ({ default: m.WastageReportingView }))
+);
+const DataManagementView = lazy(() =>
+  import('./components/DataAndReports').then((m) => ({ default: m.DataManagementView }))
+);
+const ReportsView = lazy(() =>
+  import('./components/DataAndReports').then((m) => ({ default: m.ReportsView }))
+);
+const UserManagementView = lazy(() =>
+  import('./components/UsersAndSettings').then((m) => ({ default: m.UserManagementView }))
+);
+const SettingsView = lazy(() =>
+  import('./components/UsersAndSettings').then((m) => ({ default: m.SettingsView }))
+);
+
+const RouteFallback: React.FC = () => (
+  <div className="py-16 text-center text-xs text-slate-500">Loading view...</div>
+);
 
 const ToastContainer: React.FC = () => {
   const { toasts, dismissToast } = useWorkspace();
@@ -21,7 +57,7 @@ const ToastContainer: React.FC = () => {
   return (
     <div
       aria-live="polite"
-      className="fixed top-20 right-4 z-50 flex flex-col gap-2 max-w-sm w-full px-4 sm:px-0 pointer-events-none"
+      className="fixed bottom-4 left-4 lg:left-[272px] z-50 flex flex-col gap-2 max-w-sm w-[calc(100%-2rem)] sm:w-full pointer-events-none"
     >
       {toasts.map((t) => (
         <div
@@ -67,14 +103,26 @@ const AppContent: React.FC = () => {
     return <LandingPage />;
   }
   if (page === 'login') {
-    return <LoginPage />;
+    return (
+      <Suspense fallback={<RouteFallback />}>
+        <LoginPage />
+      </Suspense>
+    );
   }
   if (page === 'register') {
-    return <RegisterPage />;
+    return (
+      <Suspense fallback={<RouteFallback />}>
+        <RegisterPage />
+      </Suspense>
+    );
   }
 
   if (!user && !isDemoMode) {
-    return <LoginPage />;
+    return (
+      <Suspense fallback={<RouteFallback />}>
+        <LoginPage />
+      </Suspense>
+    );
   }
 
   const role = user?.role ?? 'staff';
@@ -108,7 +156,11 @@ const AppContent: React.FC = () => {
     }
   };
 
-  return <SidebarLayout>{renderWorkspacePage()}</SidebarLayout>;
+  return (
+    <SidebarLayout>
+      <Suspense fallback={<RouteFallback />}>{renderWorkspacePage()}</Suspense>
+    </SidebarLayout>
+  );
 };
 
 export default function App() {

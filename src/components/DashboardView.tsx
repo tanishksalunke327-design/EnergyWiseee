@@ -24,12 +24,14 @@ import {
   YAxis,
 } from 'recharts';
 import { useWorkspace } from '../context/WorkspaceContext';
+import { addDaysIso, todayIsoDate } from '../lib/dateUtils';
 import {
   calculateDepartmentPerformance,
   formatINR,
   formatKwh,
 } from '../lib/energyCalculations';
 import type { AlertSeverity } from '../lib/types';
+import { DepartmentSelect, KpiCard } from './ui/SharedWidgets';
 
 const CHART_COLORS = ['#064E3B', '#059669', '#2563EB', '#D97706', '#475569'];
 
@@ -54,7 +56,7 @@ export const DashboardView: React.FC = () => {
 
   // Quick staff reading form state
   const [quickMeterId, setQuickMeterId] = useState('MTR-01');
-  const [quickDate, setQuickDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [quickDate, setQuickDate] = useState(() => todayIsoDate());
   const [quickKwh, setQuickKwh] = useState('');
   const [submittingQuick, setSubmittingQuick] = useState(false);
 
@@ -70,9 +72,7 @@ export const DashboardView: React.FC = () => {
       const sortedDates = Array.from(new Set(list.map((r) => r.readingDate))).sort();
       const latest = sortedDates[sortedDates.length - 1];
       if (latest) {
-        const dt = new Date(`${latest}T00:00:00Z`);
-        dt.setUTCDate(dt.getUTCDate() - Number(dateWindow) + 1);
-        const cutoff = dt.toISOString().slice(0, 10);
+        const cutoff = addDaysIso(latest, -(Number(dateWindow) - 1));
         list = list.filter((r) => r.readingDate >= cutoff);
       }
     }
@@ -226,21 +226,13 @@ export const DashboardView: React.FC = () => {
 
         <div className="flex flex-wrap items-center gap-3">
           {isAdmin && departments.length > 1 && (
-            <select
-              aria-label="Filter dashboard by department"
+            <DepartmentSelect
+              ariaLabel="Filter dashboard by department"
+              departments={departments}
               value={selectedDeptId}
-              onChange={(e) =>
-                setSelectedDeptId(e.target.value === 'all' ? 'all' : Number(e.target.value))
-              }
+              onChange={(v) => setSelectedDeptId(v === 'all' ? 'all' : Number(v))}
               className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-300 rounded-lg text-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-700"
-            >
-              <option value="all">All Departments</option>
-              {departments.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.name}
-                </option>
-              ))}
-            </select>
+            />
           )}
 
           <div
@@ -273,61 +265,43 @@ export const DashboardView: React.FC = () => {
 
       {/* 4 Primary KPIs */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <p className="text-xs font-medium text-slate-500">Total Electricity Consumption</p>
-          <p className="font-mono text-2xl font-bold text-slate-950 mt-2 tabular-nums">
-            {formatKwh(totals.totalKwh)}
-          </p>
-          <p className="text-xs text-slate-500 mt-1.5 tabular-nums">
-            Across {filteredReadings.length} meter reading{filteredReadings.length === 1 ? '' : 's'}
-          </p>
-        </div>
-
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <p className="text-xs font-medium text-slate-500">Estimated Electricity Bill</p>
-          <p className="font-mono text-2xl font-bold text-slate-950 mt-2 tabular-nums">
-            {formatINR(totals.totalCostInr)}
-          </p>
-          <p className="text-xs text-slate-500 mt-1.5">
-            Tariff estimate (excludes utility surcharges)
-          </p>
-        </div>
-
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <p className="text-xs font-medium text-slate-500">Energy Saved vs Baseline</p>
-          <div className="flex items-baseline gap-2 mt-2">
-            <p
-              className={`font-mono text-2xl font-bold tabular-nums ${
-                totals.totalSavedKwh >= 0 ? 'text-emerald-800' : 'text-red-700'
-              }`}
-            >
-              {totals.hasBaseline ? formatKwh(totals.totalSavedKwh) : 'N/A'}
-            </p>
-            {totals.hasBaseline &&
-              (totals.totalSavedKwh >= 0 ? (
+        <KpiCard
+          label="Total Electricity Consumption"
+          value={formatKwh(totals.totalKwh)}
+          subtitle={`Across ${filteredReadings.length} meter reading${filteredReadings.length === 1 ? '' : 's'}`}
+        />
+        <KpiCard
+          label="Estimated Electricity Bill"
+          value={formatINR(totals.totalCostInr)}
+          subtitle="Tariff estimate (excludes utility surcharges)"
+        />
+        <KpiCard
+          label="Energy Saved vs Baseline"
+          value={totals.hasBaseline ? formatKwh(totals.totalSavedKwh) : 'N/A'}
+          valueClassName={totals.totalSavedKwh >= 0 ? 'text-emerald-800' : 'text-red-700'}
+          icon={
+            totals.hasBaseline ? (
+              totals.totalSavedKwh >= 0 ? (
                 <TrendingDown className="w-4 h-4 text-emerald-700" aria-hidden="true" />
               ) : (
                 <TrendingUp className="w-4 h-4 text-red-700" aria-hidden="true" />
-              ))}
-          </div>
-          <p className="text-xs text-slate-500 mt-1.5">
-            {totals.hasBaseline
+              )
+            ) : undefined
+          }
+          subtitle={
+            totals.hasBaseline
               ? totals.totalSavedKwh >= 0
                 ? 'Below configured daily baseline'
                 : 'Above configured daily baseline'
-              : 'Requires 3+ days for baseline'}
-          </p>
-        </div>
-
-        <div className="bg-white border border-slate-200 rounded-xl p-5">
-          <p className="text-xs font-medium text-slate-500">Energy Efficiency Score</p>
-          <p className="font-mono text-2xl font-bold text-blue-700 mt-2 tabular-nums">
-            {filteredReadings.length > 0 ? `${totals.avgEfficiency.toFixed(1)} / 100` : 'N/A'}
-          </p>
-          <p className="text-xs text-slate-500 mt-1.5">
-            Normalized by area, occupancy &amp; hours
-          </p>
-        </div>
+              : 'Requires 3+ days for baseline'
+          }
+        />
+        <KpiCard
+          label="Energy Efficiency Score"
+          value={filteredReadings.length > 0 ? `${totals.avgEfficiency.toFixed(1)} / 100` : 'N/A'}
+          valueClassName="text-blue-700"
+          subtitle="Normalized by area, occupancy & hours"
+        />
       </div>
 
       {/* Staff Quick Actions */}

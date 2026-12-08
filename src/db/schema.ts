@@ -187,6 +187,7 @@ export const wastageReports = pgTable(
   },
   (table) => ({
     orgDeptIdx: index('wastage_org_dept_idx').on(table.organizationId, table.departmentId),
+    orgStatusIdx: index('wastage_org_status_idx').on(table.organizationId, table.status),
   })
 );
 
@@ -216,6 +217,7 @@ export const aiRecommendations = pgTable(
   (table) => ({
     orgSigUnique: uniqueIndex('ai_rec_org_sig_idx').on(table.organizationId, table.signatureHash),
     orgIdx: index('ai_rec_org_idx').on(table.organizationId),
+    orgAnalyzedIdx: index('ai_rec_org_analyzed_idx').on(table.organizationId, table.analyzedAt),
   })
 );
 
@@ -261,6 +263,7 @@ export const auditLogs = pgTable(
   },
   (table) => ({
     orgIdx: index('audit_org_idx').on(table.organizationId),
+    orgCreatedIdx: index('audit_org_created_idx').on(table.organizationId, table.createdAt),
   })
 );
 

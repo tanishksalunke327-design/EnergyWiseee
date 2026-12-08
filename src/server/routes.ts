@@ -1,7 +1,6 @@
 import { and, desc, eq, gte, lte } from 'drizzle-orm';
 import express, { type Router } from 'express';
 import rateLimit from 'express-rate-limit';
-import { z } from 'zod';
 import { db, isDatabaseConfigured } from '../db/index.ts';
 import {
   aiRecommendations,
@@ -15,21 +14,14 @@ import {
   profiles,
   wastageReports,
 } from '../db/schema.ts';
-import { detectEnergyAlerts } from '../lib/alertsEngine.ts';
 import { isValidIsoDate, parseAndValidateReadingsCsv } from '../lib/csvUtils.ts';
+import { formatUtcTimestamp, todayIsoDate } from '../lib/dateUtils.ts';
 import {
   calculateElectricityCost,
   calculateReadingConsumption,
 } from '../lib/energyCalculations.ts';
 import { adminAuth } from '../lib/firebase-admin.ts';
-import type {
-  Department,
-  EnergyAlert,
-  EnergyReading,
-  Organization,
-  UserRole,
-  WastageReport,
-} from '../lib/types.ts';
+import type { UserProfile, UserRole } from '../lib/types.ts';
 import { analyzeEnergyWithGeminiOrFallback } from './aiService.ts';
 import {
   clearSessionCookie,
@@ -47,6 +39,35 @@ import {
   verifySessionToken,
   type AuthenticatedRequest,
 } from './auth.ts';
+import {
+  mapAlertRow,
+  mapDepartmentRow,
+  mapReadingRow,
+  mapSafeProfileRow,
+  mapWastageRow,
+  safeProfileColumns,
+  syncAlertsForOrganization,
+  writeAuditLog,
+} from './services.ts';
+import {
+  CreateEnergyGoalSchema,
+  CreateReadingSchema,
+  CreateUserSchema,
+  CreateWastageReportSchema,
+  CsvImportSchema,
+  DemoAnalyzePayloadSchema,
+  DepartmentPatchSchema,
+  DepartmentSchema,
+  ElectricityRateSchema,
+  GoogleAuthSchema,
+  LoginSchema,
+  OrganizationUpdateSchema,
+  RegisterSchema,
+  ResolveAlertSchema,
+  UpdateReadingSchema,
+  UpdateUserSchema,
+  UpdateWastageReportSchema,
+} from './validation.ts';
 
 // In-memory brute-force lockout tracker per email
 const failedLoginTracker = new Map<string, { count: number; lockUntil: number }>();
@@ -67,87 +88,9 @@ const aiRateLimiter = rateLimit({
   message: { error: 'AI analysis rate limit reached. Please wait a few minutes.' },
 });
 
-async function writeAuditLog(
-  organizationId: number,
-  actorProfileId: number | null,
-  actorEmail: string,
-  action: string,
-  resourceType: string,
-  resourceId: string,
-  details: string
-) {
-  try {
-    await db.insert(auditLogs).values({
-      organizationId,
-      actorProfileId,
-      actorEmail,
-      action,
-      resourceType,
-      resourceId,
-      details,
-    });
-  } catch (err) {
-    console.error('Audit log insert failed:', err);
-  }
-}
-
-async function syncAlertsForOrganization(organizationId: number): Promise<void> {
-  const [orgRows, deptRows, readingRows, wastageRows] = await Promise.all([
-    db.select().from(organizations).where(eq(organizations.id, organizationId)).limit(1),
-    db.select().from(departments).where(eq(departments.organizationId, organizationId)),
-    db.select().from(energyReadings).where(eq(energyReadings.organizationId, organizationId)),
-    db.select().from(wastageReports).where(eq(wastageReports.organizationId, organizationId)),
-  ]);
-
-  const org = orgRows[0];
-  if (!org) return;
-
-  const mappedDepts: Department[] = deptRows.map((d) => ({
-    ...d,
-    equipmentTier: d.equipmentTier as Department['equipmentTier'],
-    createdAt: d.createdAt?.toISOString(),
-  }));
-
-  const mappedReadings: EnergyReading[] = readingRows.map((r) => ({
-    ...r,
-    readingType: r.readingType as EnergyReading['readingType'],
-    createdAt: r.createdAt?.toISOString(),
-  }));
-
-  const mappedWastage: WastageReport[] = wastageRows.map((w) => ({
-    ...w,
-    category: w.category as WastageReport['category'],
-    status: w.status as WastageReport['status'],
-    createdAt: w.createdAt?.toISOString(),
-    updatedAt: w.updatedAt?.toISOString(),
-  }));
-
-  const candidates = detectEnergyAlerts(
-    mappedDepts,
-    mappedReadings,
-    mappedWastage,
-    org.alertSpikeThresholdPct
-  );
-
-  for (const c of candidates) {
-    await db
-      .insert(energyAlerts)
-      .values({
-        organizationId,
-        departmentId: c.departmentId,
-        severity: c.severity,
-        category: c.category,
-        eventKey: c.eventKey,
-        title: c.title,
-        description: c.description,
-        baselineKwh: c.baselineKwh,
-        observedKwh: c.observedKwh,
-        status: 'open',
-      })
-      .onConflictDoNothing({
-        target: [energyAlerts.organizationId, energyAlerts.eventKey],
-      });
-  }
+function parsePositiveIdParam(raw: string | string[] | undefined): number | null {
+  const id = Number(Array.isArray(raw) ? raw[0] : raw);
+  return Number.isInteger(id) && id > 0 ? id : null;
 }
 
 export function createApiRouter(): Router {
@@ -181,14 +124,6 @@ export function createApiRouter(): Router {
   // AUTHENTICATION ROUTES
   // ==========================================
 
-  const RegisterSchema = z.object({
-    fullName: z.string().trim().min(2).max(100),
-    email: z.string().trim().email().max(160),
-    password: z.string().min(8).max(128),
-    organizationName: z.string().trim().min(2).max(120).optional(),
-    orgType: z.string().trim().min(2).max(80).optional(),
-  });
-
   router.post('/auth/register', authRateLimiter, async (req, res) => {
     try {
       const parsed = RegisterSchema.safeParse(req.body);
@@ -219,7 +154,7 @@ export function createApiRouter(): Router {
       const { hash, salt } = hashPassword(password);
 
       // Determine organization & safe initial role (never trust client-submitted role)
-      const existingOrgs = await db.select().from(organizations).limit(1);
+      const existingOrgs = await db.select({ id: organizations.id }).from(organizations).limit(1);
       let orgId: number;
       let assignedRole: UserRole = 'staff';
 
@@ -236,28 +171,28 @@ export function createApiRouter(): Router {
         orgId = newOrg.id;
         assignedRole = 'admin';
 
-        // Seed 1 default department & tariff so the new organization is immediately usable
-        await db.insert(departments).values({
-          organizationId: orgId,
-          name: 'Main Facility',
-          code: 'MAIN',
-          floorAreaSqFt: 8000,
-          occupancy: 120,
-          operatingHoursPerDay: 10,
-          equipmentTier: 'standard',
-          baselineDailyKwh: 120,
-          thresholdDailyKwh: 160,
-          monthlyBudgetInr: 35000,
-        });
-
-        await db.insert(electricityRates).values({
-          organizationId: orgId,
-          name: 'Standard Commercial Tariff',
-          ratePerKwh: 8.5,
-          fixedChargeInr: 0,
-          effectiveFrom: new Date().toISOString().slice(0, 10),
-          isActive: true,
-        });
+        await Promise.all([
+          db.insert(departments).values({
+            organizationId: orgId,
+            name: 'Main Facility',
+            code: 'MAIN',
+            floorAreaSqFt: 8000,
+            occupancy: 120,
+            operatingHoursPerDay: 10,
+            equipmentTier: 'standard',
+            baselineDailyKwh: 120,
+            thresholdDailyKwh: 160,
+            monthlyBudgetInr: 35000,
+          }),
+          db.insert(electricityRates).values({
+            organizationId: orgId,
+            name: 'Standard Commercial Tariff',
+            ratePerKwh: 8.5,
+            fixedChargeInr: 0,
+            effectiveFrom: todayIsoDate(),
+            isActive: true,
+          }),
+        ]);
       } else {
         orgId = existingOrgs[0].id;
         const anyUsers = await db
@@ -307,11 +242,6 @@ export function createApiRouter(): Router {
       console.error('Registration error:', err);
       res.status(500).json({ error: 'Registration failed. Please try again.' });
     }
-  });
-
-  const LoginSchema = z.object({
-    email: z.string().trim().email(),
-    password: z.string().min(1).max(128),
   });
 
   router.post('/auth/login', authRateLimiter, async (req, res) => {
@@ -385,8 +315,12 @@ export function createApiRouter(): Router {
 
   router.post('/auth/google', authRateLimiter, async (req, res) => {
     try {
-      const idToken = z.string().min(20).parse(req.body?.idToken);
-      const decoded = await adminAuth.verifyIdToken(idToken);
+      const parsed = GoogleAuthSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Valid Google ID token is required.' });
+        return;
+      }
+      const decoded = await adminAuth.verifyIdToken(parsed.data.idToken);
       if (!decoded.email) {
         res.status(400).json({ error: 'Google account must provide a verified email address.' });
         return;
@@ -430,7 +364,7 @@ export function createApiRouter(): Router {
         return;
       }
       const rows = await db
-        .select()
+        .select(safeProfileColumns)
         .from(profiles)
         .where(eq(profiles.id, payload.profileId))
         .limit(1);
@@ -447,7 +381,7 @@ export function createApiRouter(): Router {
         .limit(1);
       res.json({
         authenticated: true,
-        user: sanitizeProfileRow(profileRow),
+        user: mapSafeProfileRow(profileRow),
         organization: orgRows[0] ?? null,
       });
     } catch {
@@ -474,34 +408,18 @@ export function createApiRouter(): Router {
   // ==========================================
   router.post('/demo/analyze', aiRateLimiter, async (req, res) => {
     try {
-      const DemoPayloadSchema = z.object({
-        organization: z.object({
-          id: z.number(),
-          name: z.string(),
-          orgType: z.string(),
-          currency: z.string(),
-          defaultRatePerKwh: z.number().positive(),
-          fixedMonthlyChargeInr: z.number().min(0),
-          alertSpikeThresholdPct: z.number().min(5),
-        }),
-        departments: z.array(z.any()).max(20),
-        readings: z.array(z.any()).max(1000),
-        alerts: z.array(z.any()).max(100),
-        wastageReports: z.array(z.any()).max(100),
-      });
-
-      const parsed = DemoPayloadSchema.safeParse(req.body);
+      const parsed = DemoAnalyzePayloadSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: 'Invalid demo dataset payload.' });
         return;
       }
 
       const result = await analyzeEnergyWithGeminiOrFallback(
-        parsed.data.organization as Organization,
-        parsed.data.departments as Department[],
-        parsed.data.readings as EnergyReading[],
-        parsed.data.alerts as EnergyAlert[],
-        parsed.data.wastageReports as WastageReport[]
+        parsed.data.organization,
+        parsed.data.departments,
+        parsed.data.readings,
+        parsed.data.alerts,
+        parsed.data.wastageReports
       );
 
       res.json(result);
@@ -521,12 +439,14 @@ export function createApiRouter(): Router {
       const isAdmin = user.role === 'admin';
       const scopedDeptId = !isAdmin ? user.departmentId : null;
 
-      const startDate = typeof req.query.startDate === 'string' && isValidIsoDate(req.query.startDate)
-        ? req.query.startDate
-        : null;
-      const endDate = typeof req.query.endDate === 'string' && isValidIsoDate(req.query.endDate)
-        ? req.query.endDate
-        : null;
+      const startDate =
+        typeof req.query.startDate === 'string' && isValidIsoDate(req.query.startDate)
+          ? req.query.startDate
+          : null;
+      const endDate =
+        typeof req.query.endDate === 'string' && isValidIsoDate(req.query.endDate)
+          ? req.query.endDate
+          : null;
 
       const [orgRows, deptRows, rateRows, goalRows] = await Promise.all([
         db.select().from(organizations).where(eq(organizations.id, orgId)).limit(1),
@@ -549,34 +469,24 @@ export function createApiRouter(): Router {
               .where(and(eq(energyGoals.organizationId, orgId), eq(energyGoals.departmentId, scopedDeptId))),
       ]);
 
-      // Build reading conditions strictly with backend identity
       const readingConditions = [eq(energyReadings.organizationId, orgId)];
       if (!isAdmin) {
-        if (scopedDeptId) {
-          readingConditions.push(eq(energyReadings.departmentId, scopedDeptId));
-        } else {
-          // Unassigned staff/dept head sees empty readings until assigned by admin
-          readingConditions.push(eq(energyReadings.departmentId, -1));
-        }
+        readingConditions.push(eq(energyReadings.departmentId, scopedDeptId ?? -1));
       }
       if (startDate) readingConditions.push(gte(energyReadings.readingDate, startDate));
       if (endDate) readingConditions.push(lte(energyReadings.readingDate, endDate));
 
       const alertConditions = [eq(energyAlerts.organizationId, orgId)];
-      if (!isAdmin && scopedDeptId) {
-        alertConditions.push(eq(energyAlerts.departmentId, scopedDeptId));
-      } else if (!isAdmin && !scopedDeptId) {
-        alertConditions.push(eq(energyAlerts.departmentId, -1));
+      if (!isAdmin) {
+        alertConditions.push(eq(energyAlerts.departmentId, scopedDeptId ?? -1));
       }
 
       const wastageConditions = [eq(wastageReports.organizationId, orgId)];
-      if (!isAdmin && scopedDeptId) {
-        wastageConditions.push(eq(wastageReports.departmentId, scopedDeptId));
-      } else if (!isAdmin && !scopedDeptId) {
-        wastageConditions.push(eq(wastageReports.departmentId, -1));
+      if (!isAdmin) {
+        wastageConditions.push(eq(wastageReports.departmentId, scopedDeptId ?? -1));
       }
 
-      const [readingRows, alertRows, wastageRows, recRows] = await Promise.all([
+      const [readingRows, alertRows, wastageRows, recRows, rawUsers, rawLogs] = await Promise.all([
         db
           .select()
           .from(energyReadings)
@@ -601,30 +511,24 @@ export function createApiRouter(): Router {
           .where(eq(aiRecommendations.organizationId, orgId))
           .orderBy(desc(aiRecommendations.analyzedAt))
           .limit(50),
+        isAdmin
+          ? db.select(safeProfileColumns).from(profiles).where(eq(profiles.organizationId, orgId))
+          : Promise.resolve([]),
+        isAdmin
+          ? db
+              .select()
+              .from(auditLogs)
+              .where(eq(auditLogs.organizationId, orgId))
+              .orderBy(desc(auditLogs.createdAt))
+              .limit(100)
+          : Promise.resolve([]),
       ]);
 
-      // Filter AI recommendations for non-admin users to their department or org-wide notices
       const filteredRecs = isAdmin
         ? recRows
         : recRows.filter((r) => r.departmentId === null || r.departmentId === scopedDeptId);
 
-      // Admin-only user directory and audit logs
-      let usersList: ReturnType<typeof sanitizeProfileRow>[] = [];
-      let logsList: typeof auditLogs.$inferSelect[] = [];
-      if (isAdmin) {
-        const [rawUsers, rawLogs] = await Promise.all([
-          db.select().from(profiles).where(eq(profiles.organizationId, orgId)),
-          db
-            .select()
-            .from(auditLogs)
-            .where(eq(auditLogs.organizationId, orgId))
-            .orderBy(desc(auditLogs.createdAt))
-            .limit(100),
-        ]);
-        usersList = rawUsers.map(sanitizeProfileRow);
-        logsList = rawLogs;
-      }
-
+      const usersList: UserProfile[] = rawUsers.map(mapSafeProfileRow);
       const deptMap = new Map(deptRows.map((d) => [d.id, d.name]));
 
       res.json({
@@ -651,7 +555,7 @@ export function createApiRouter(): Router {
             : 'Organization-wide',
         })),
         users: usersList,
-        auditLogs: logsList,
+        auditLogs: rawLogs,
       });
     } catch (err) {
       console.error('Workspace fetch error:', err);
@@ -668,14 +572,7 @@ export function createApiRouter(): Router {
     requireRole('admin'),
     async (req: AuthenticatedRequest, res) => {
       try {
-        const Schema = z.object({
-          name: z.string().trim().min(2).max(120).optional(),
-          orgType: z.string().trim().min(2).max(80).optional(),
-          defaultRatePerKwh: z.number().positive().max(100).optional(),
-          fixedMonthlyChargeInr: z.number().min(0).max(500000).optional(),
-          alertSpikeThresholdPct: z.number().min(5).max(200).optional(),
-        });
-        const parsed = Schema.safeParse(req.body);
+        const parsed = OrganizationUpdateSchema.safeParse(req.body);
         if (!parsed.success) {
           res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid organization settings.' });
           return;
@@ -710,15 +607,7 @@ export function createApiRouter(): Router {
     requireRole('admin'),
     async (req: AuthenticatedRequest, res) => {
       try {
-        const Schema = z.object({
-          name: z.string().trim().min(2).max(100),
-          ratePerKwh: z.number().positive().max(100),
-          fixedChargeInr: z.number().min(0).max(500000).default(0),
-          peakMultiplier: z.number().min(0.5).max(3).default(1.2),
-          offPeakMultiplier: z.number().min(0.2).max(2).default(0.85),
-          effectiveFrom: z.string().refine(isValidIsoDate, 'Valid effective date (YYYY-MM-DD) required.'),
-        });
-        const parsed = Schema.safeParse(req.body);
+        const parsed = ElectricityRateSchema.safeParse(req.body);
         if (!parsed.success) {
           res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid electricity rate.' });
           return;
@@ -766,25 +655,13 @@ export function createApiRouter(): Router {
   // ==========================================
   // DEPARTMENTS CRUD (ADMIN ONLY)
   // ==========================================
-  const DeptSchema = z.object({
-    name: z.string().trim().min(2).max(100),
-    code: z.string().trim().min(2).max(20).transform((s) => s.toUpperCase()),
-    floorAreaSqFt: z.number().min(100).max(1000000),
-    occupancy: z.number().int().min(1).max(50000),
-    operatingHoursPerDay: z.number().min(1).max(24),
-    equipmentTier: z.enum(['standard', 'hvac_heavy', 'compute_heavy']),
-    baselineDailyKwh: z.number().min(1).max(100000),
-    thresholdDailyKwh: z.number().min(1).max(150000),
-    monthlyBudgetInr: z.number().min(100).max(50000000),
-  });
-
   router.post(
     '/departments',
     requireAuth,
     requireRole('admin'),
     async (req: AuthenticatedRequest, res) => {
       try {
-        const parsed = DeptSchema.safeParse(req.body);
+        const parsed = DepartmentSchema.safeParse(req.body);
         if (!parsed.success) {
           res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid department details.' });
           return;
@@ -826,12 +703,12 @@ export function createApiRouter(): Router {
     requireRole('admin'),
     async (req: AuthenticatedRequest, res) => {
       try {
-        const deptId = Number(req.params.id);
-        if (!Number.isInteger(deptId) || deptId <= 0) {
+        const deptId = parsePositiveIdParam(req.params.id);
+        if (!deptId) {
           res.status(400).json({ error: 'Invalid department ID.' });
           return;
         }
-        const parsed = DeptSchema.partial().safeParse(req.body);
+        const parsed = DepartmentPatchSchema.safeParse(req.body);
         if (!parsed.success) {
           res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid department update.' });
           return;
@@ -870,8 +747,8 @@ export function createApiRouter(): Router {
     requireRole('admin'),
     async (req: AuthenticatedRequest, res) => {
       try {
-        const deptId = Number(req.params.id);
-        if (!Number.isInteger(deptId) || deptId <= 0) {
+        const deptId = parsePositiveIdParam(req.params.id);
+        if (!deptId) {
           res.status(400).json({ error: 'Invalid department ID.' });
           return;
         }
@@ -911,14 +788,7 @@ export function createApiRouter(): Router {
     requireRole('admin'),
     async (req: AuthenticatedRequest, res) => {
       try {
-        const Schema = z.object({
-          fullName: z.string().trim().min(2).max(100),
-          email: z.string().trim().email().max(160),
-          password: z.string().min(8).max(128),
-          role: z.enum(['admin', 'department_head', 'staff']),
-          departmentId: z.number().int().positive().nullable().optional(),
-        });
-        const parsed = Schema.safeParse(req.body);
+        const parsed = CreateUserSchema.safeParse(req.body);
         if (!parsed.success) {
           res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid user details.' });
           return;
@@ -997,18 +867,12 @@ export function createApiRouter(): Router {
     requireRole('admin'),
     async (req: AuthenticatedRequest, res) => {
       try {
-        const targetId = Number(req.params.id);
-        if (!Number.isInteger(targetId) || targetId <= 0) {
+        const targetId = parsePositiveIdParam(req.params.id);
+        if (!targetId) {
           res.status(400).json({ error: 'Invalid user ID.' });
           return;
         }
-        const Schema = z.object({
-          fullName: z.string().trim().min(2).max(100).optional(),
-          role: z.enum(['admin', 'department_head', 'staff']).optional(),
-          departmentId: z.number().int().positive().nullable().optional(),
-          isActive: z.boolean().optional(),
-        });
-        const parsed = Schema.safeParse(req.body);
+        const parsed = UpdateUserSchema.safeParse(req.body);
         if (!parsed.success) {
           res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid update payload.' });
           return;
@@ -1071,25 +935,12 @@ export function createApiRouter(): Router {
   router.post('/readings', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const user = req.authProfile!;
-      const Schema = z.object({
-        departmentId: z.number().int().positive().optional(),
-        meterId: z.string().trim().min(1).max(64),
-        readingDate: z.string().refine(isValidIsoDate, 'Valid reading date (YYYY-MM-DD) is required.'),
-        readingType: z.enum(['interval', 'cumulative']).default('interval'),
-        consumptionKwh: z.number().nullable().optional(),
-        meterReadingValue: z.number().nullable().optional(),
-        previousMeterReading: z.number().nullable().optional(),
-        ratePerKwh: z.number().positive().max(100).optional(),
-        notes: z.string().trim().max(300).optional(),
-      });
-
-      const parsed = Schema.safeParse(req.body);
+      const parsed = CreateReadingSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid reading input.' });
         return;
       }
 
-      // Enforce department isolation on backend
       const targetDeptId =
         user.role === 'admin'
           ? parsed.data.departmentId
@@ -1109,11 +960,19 @@ export function createApiRouter(): Router {
         return;
       }
 
-      const deptRows = await db
-        .select()
-        .from(departments)
-        .where(and(eq(departments.id, targetDeptId), eq(departments.organizationId, user.organizationId)))
-        .limit(1);
+      const [deptRows, orgRows] = await Promise.all([
+        db
+          .select({ id: departments.id, name: departments.name })
+          .from(departments)
+          .where(and(eq(departments.id, targetDeptId), eq(departments.organizationId, user.organizationId)))
+          .limit(1),
+        db
+          .select({ defaultRatePerKwh: organizations.defaultRatePerKwh })
+          .from(organizations)
+          .where(eq(organizations.id, user.organizationId))
+          .limit(1),
+      ]);
+
       if (deptRows.length === 0) {
         res.status(404).json({ error: 'Department not found in your organization.' });
         return;
@@ -1131,11 +990,6 @@ export function createApiRouter(): Router {
         return;
       }
 
-      const orgRows = await db
-        .select()
-        .from(organizations)
-        .where(eq(organizations.id, user.organizationId))
-        .limit(1);
       const effectiveRate = parsed.data.ratePerKwh ?? orgRows[0]?.defaultRatePerKwh ?? 8.5;
       const { estimatedCostInr } = calculateElectricityCost(calc.consumptionKwh, effectiveRate);
 
@@ -1159,16 +1013,18 @@ export function createApiRouter(): Router {
         })
         .returning();
 
-      await syncAlertsForOrganization(user.organizationId);
-      await writeAuditLog(
-        user.organizationId,
-        user.id,
-        user.email,
-        'READING_CREATED',
-        'energy_reading',
-        String(created.id),
-        `${created.consumptionKwh} kWh for ${deptRows[0].name} (${created.readingDate})`
-      );
+      await Promise.all([
+        syncAlertsForOrganization(user.organizationId),
+        writeAuditLog(
+          user.organizationId,
+          user.id,
+          user.email,
+          'READING_CREATED',
+          'energy_reading',
+          String(created.id),
+          `${created.consumptionKwh} kWh for ${deptRows[0].name} (${created.readingDate})`
+        ),
+      ]);
 
       res.status(201).json({ ...created, departmentName: deptRows[0].name });
     } catch (err: unknown) {
@@ -1191,10 +1047,18 @@ export function createApiRouter(): Router {
     async (req: AuthenticatedRequest, res) => {
       try {
         const user = req.authProfile!;
-        const csvText = z.string().min(10).max(2_000_000).parse(req.body?.csvText);
+        const parsed = CsvImportSchema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: 'Valid CSV payload is required.' });
+          return;
+        }
 
-        const [orgRows, deptRows, existingRows] = await Promise.all([
-          db.select().from(organizations).where(eq(organizations.id, user.organizationId)).limit(1),
+        const [orgRows, deptRows, existingKeysRows] = await Promise.all([
+          db
+            .select({ defaultRatePerKwh: organizations.defaultRatePerKwh })
+            .from(organizations)
+            .where(eq(organizations.id, user.organizationId))
+            .limit(1),
           user.role === 'admin'
             ? db.select().from(departments).where(eq(departments.organizationId, user.organizationId))
             : user.departmentId
@@ -1208,23 +1072,25 @@ export function createApiRouter(): Router {
                   )
                 )
             : Promise.resolve([]),
-          db.select().from(energyReadings).where(eq(energyReadings.organizationId, user.organizationId)),
+          db
+            .select({
+              departmentId: energyReadings.departmentId,
+              meterId: energyReadings.meterId,
+              readingDate: energyReadings.readingDate,
+            })
+            .from(energyReadings)
+            .where(eq(energyReadings.organizationId, user.organizationId)),
         ]);
 
         const existingKeys = new Set(
-          existingRows.map(
+          existingKeysRows.map(
             (r) => `${r.departmentId}::${r.meterId.toUpperCase()}::${r.readingDate}`
           )
         );
-        const mappedDepts: Department[] = deptRows.map((d) => ({
-          ...d,
-          equipmentTier: d.equipmentTier as Department['equipmentTier'],
-          createdAt: d.createdAt?.toISOString(),
-        }));
 
         const summary = parseAndValidateReadingsCsv(
-          csvText,
-          mappedDepts,
+          parsed.data.csvText,
+          deptRows.map(mapDepartmentRow),
           existingKeys,
           orgRows[0]?.defaultRatePerKwh ?? 8.5
         );
@@ -1247,16 +1113,18 @@ export function createApiRouter(): Router {
               recordedByProfileId: user.id,
             }))
           );
-          await syncAlertsForOrganization(user.organizationId);
-          await writeAuditLog(
-            user.organizationId,
-            user.id,
-            user.email,
-            'CSV_IMPORT',
-            'energy_reading',
-            'batch',
-            `Imported ${summary.importedCount} rows (${summary.failedCount} failed, ${summary.duplicateCount} duplicates)`
-          );
+          await Promise.all([
+            syncAlertsForOrganization(user.organizationId),
+            writeAuditLog(
+              user.organizationId,
+              user.id,
+              user.email,
+              'CSV_IMPORT',
+              'energy_reading',
+              'batch',
+              `Imported ${summary.importedCount} rows (${summary.failedCount} failed, ${summary.duplicateCount} duplicates)`
+            ),
+          ]);
         }
 
         res.json({
@@ -1279,17 +1147,12 @@ export function createApiRouter(): Router {
     requireRole('admin', 'department_head'),
     async (req: AuthenticatedRequest, res) => {
       try {
-        const readingId = Number(req.params.id);
-        if (!Number.isInteger(readingId) || readingId <= 0) {
+        const readingId = parsePositiveIdParam(req.params.id);
+        if (!readingId) {
           res.status(400).json({ error: 'Invalid reading ID.' });
           return;
         }
-        const Schema = z.object({
-          consumptionKwh: z.number().min(0).max(500000),
-          ratePerKwh: z.number().positive().max(100),
-          notes: z.string().trim().max(300).nullable().optional(),
-        });
-        const parsed = Schema.safeParse(req.body);
+        const parsed = UpdateReadingSchema.safeParse(req.body);
         if (!parsed.success) {
           res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid reading update.' });
           return;
@@ -1297,7 +1160,11 @@ export function createApiRouter(): Router {
 
         const user = req.authProfile!;
         const existing = await db
-          .select()
+          .select({
+            id: energyReadings.id,
+            departmentId: energyReadings.departmentId,
+            notes: energyReadings.notes,
+          })
           .from(energyReadings)
           .where(and(eq(energyReadings.id, readingId), eq(energyReadings.organizationId, user.organizationId)))
           .limit(1);
@@ -1329,16 +1196,18 @@ export function createApiRouter(): Router {
           .where(eq(energyReadings.id, readingId))
           .returning();
 
-        await syncAlertsForOrganization(user.organizationId);
-        await writeAuditLog(
-          user.organizationId,
-          user.id,
-          user.email,
-          'READING_UPDATED',
-          'energy_reading',
-          String(readingId),
-          `Updated consumption to ${parsed.data.consumptionKwh} kWh`
-        );
+        await Promise.all([
+          syncAlertsForOrganization(user.organizationId),
+          writeAuditLog(
+            user.organizationId,
+            user.id,
+            user.email,
+            'READING_UPDATED',
+            'energy_reading',
+            String(readingId),
+            `Updated consumption to ${parsed.data.consumptionKwh} kWh`
+          ),
+        ]);
         res.json(updated);
       } catch (err) {
         console.error('Update reading error:', err);
@@ -1353,14 +1222,19 @@ export function createApiRouter(): Router {
     requireRole('admin', 'department_head'),
     async (req: AuthenticatedRequest, res) => {
       try {
-        const readingId = Number(req.params.id);
-        if (!Number.isInteger(readingId) || readingId <= 0) {
+        const readingId = parsePositiveIdParam(req.params.id);
+        if (!readingId) {
           res.status(400).json({ error: 'Invalid reading ID.' });
           return;
         }
         const user = req.authProfile!;
         const existing = await db
-          .select()
+          .select({
+            id: energyReadings.id,
+            departmentId: energyReadings.departmentId,
+            meterId: energyReadings.meterId,
+            readingDate: energyReadings.readingDate,
+          })
           .from(energyReadings)
           .where(and(eq(energyReadings.id, readingId), eq(energyReadings.organizationId, user.organizationId)))
           .limit(1);
@@ -1401,19 +1275,23 @@ export function createApiRouter(): Router {
     requireRole('admin'),
     async (req: AuthenticatedRequest, res) => {
       try {
-        const alertId = Number(req.params.id);
-        if (!Number.isInteger(alertId) || alertId <= 0) {
+        const alertId = parsePositiveIdParam(req.params.id);
+        if (!alertId) {
           res.status(400).json({ error: 'Invalid alert ID.' });
           return;
         }
-        const notes = z.string().trim().max(400).optional().parse(req.body?.resolutionNotes);
+        const parsed = ResolveAlertSchema.safeParse(req.body ?? {});
+        if (!parsed.success) {
+          res.status(400).json({ error: 'Invalid resolution notes.' });
+          return;
+        }
         const user = req.authProfile!;
 
         const [updated] = await db
           .update(energyAlerts)
           .set({
             status: 'resolved',
-            resolutionNotes: notes || 'Reviewed and resolved by administrator.',
+            resolutionNotes: parsed.data.resolutionNotes || 'Reviewed and resolved by administrator.',
             resolvedByProfileId: user.id,
             resolvedAt: new Date(),
           })
@@ -1448,24 +1326,7 @@ export function createApiRouter(): Router {
   router.post('/wastage-reports', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const user = req.authProfile!;
-      const Schema = z.object({
-        departmentId: z.number().int().positive().optional(),
-        location: z.string().trim().min(2).max(160),
-        category: z.enum(['lights', 'fans', 'computers', 'air_conditioning', 'other']),
-        description: z.string().trim().min(5).max(500),
-        reportedAt: z.string().trim().min(4).max(40).optional(),
-        imageDataUrl: z
-          .string()
-          .max(350000)
-          .refine(
-            (val) => /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/.test(val),
-            'Only PNG, JPEG, or WebP images up to 250 KB are allowed.'
-          )
-          .nullable()
-          .optional(),
-      });
-
-      const parsed = Schema.safeParse(req.body);
+      const parsed = CreateWastageReportSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid wastage report.' });
         return;
@@ -1489,7 +1350,7 @@ export function createApiRouter(): Router {
       }
 
       const deptRows = await db
-        .select()
+        .select({ id: departments.id, name: departments.name })
         .from(departments)
         .where(and(eq(departments.id, targetDeptId), eq(departments.organizationId, user.organizationId)))
         .limit(1);
@@ -1508,22 +1369,24 @@ export function createApiRouter(): Router {
           location: parsed.data.location,
           category: parsed.data.category,
           description: parsed.data.description,
-          reportedAt: parsed.data.reportedAt || new Date().toISOString().slice(0, 16).replace('T', ' '),
+          reportedAt: parsed.data.reportedAt || formatUtcTimestamp(),
           imageDataUrl: parsed.data.imageDataUrl ?? null,
           status: 'pending',
         })
         .returning();
 
-      await syncAlertsForOrganization(user.organizationId);
-      await writeAuditLog(
-        user.organizationId,
-        user.id,
-        user.email,
-        'WASTAGE_REPORTED',
-        'wastage_report',
-        String(created.id),
-        `${created.category} at ${created.location}`
-      );
+      await Promise.all([
+        syncAlertsForOrganization(user.organizationId),
+        writeAuditLog(
+          user.organizationId,
+          user.id,
+          user.email,
+          'WASTAGE_REPORTED',
+          'wastage_report',
+          String(created.id),
+          `${created.category} at ${created.location}`
+        ),
+      ]);
 
       res.status(201).json({ ...created, departmentName: deptRows[0].name });
     } catch (err) {
@@ -1538,23 +1401,23 @@ export function createApiRouter(): Router {
     requireRole('admin', 'department_head'),
     async (req: AuthenticatedRequest, res) => {
       try {
-        const reportId = Number(req.params.id);
-        if (!Number.isInteger(reportId) || reportId <= 0) {
+        const reportId = parsePositiveIdParam(req.params.id);
+        if (!reportId) {
           res.status(400).json({ error: 'Invalid report ID.' });
           return;
         }
-        const Schema = z.object({
-          status: z.enum(['pending', 'in_progress', 'resolved']),
-          adminNotes: z.string().trim().max(400).nullable().optional(),
-        });
-        const parsed = Schema.safeParse(req.body);
+        const parsed = UpdateWastageReportSchema.safeParse(req.body);
         if (!parsed.success) {
           res.status(400).json({ error: 'Invalid status update.' });
           return;
         }
         const user = req.authProfile!;
         const existing = await db
-          .select()
+          .select({
+            id: wastageReports.id,
+            departmentId: wastageReports.departmentId,
+            adminNotes: wastageReports.adminNotes,
+          })
           .from(wastageReports)
           .where(and(eq(wastageReports.id, reportId), eq(wastageReports.organizationId, user.organizationId)))
           .limit(1);
@@ -1596,15 +1459,7 @@ export function createApiRouter(): Router {
     async (req: AuthenticatedRequest, res) => {
       try {
         const user = req.authProfile!;
-        const Schema = z.object({
-          title: z.string().trim().min(3).max(140),
-          departmentId: z.number().int().positive().nullable().optional(),
-          targetReductionPct: z.number().min(1).max(75),
-          baselineKwh: z.number().positive(),
-          startDate: z.string().refine(isValidIsoDate),
-          endDate: z.string().refine(isValidIsoDate),
-        });
-        const parsed = Schema.safeParse(req.body);
+        const parsed = CreateEnergyGoalSchema.safeParse(req.body);
         if (!parsed.success) {
           res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid energy goal.' });
           return;
@@ -1680,68 +1535,50 @@ export function createApiRouter(): Router {
             ...org,
             createdAt: org.createdAt?.toISOString(),
           },
-          deptRows.map((d) => ({
-            ...d,
-            equipmentTier: d.equipmentTier as Department['equipmentTier'],
-            createdAt: d.createdAt?.toISOString(),
-          })),
-          readingRows.map((r) => ({
-            ...r,
-            readingType: r.readingType as EnergyReading['readingType'],
-            createdAt: r.createdAt?.toISOString(),
-          })),
-          alertRows.map((a) => ({
-            ...a,
-            severity: a.severity as EnergyAlert['severity'],
-            status: a.status as EnergyAlert['status'],
-            createdAt: a.createdAt.toISOString(),
-            resolvedAt: a.resolvedAt?.toISOString() ?? null,
-          })),
-          wastageRows.map((w) => ({
-            ...w,
-            category: w.category as WastageReport['category'],
-            status: w.status as WastageReport['status'],
-            createdAt: w.createdAt?.toISOString(),
-            updatedAt: w.updatedAt?.toISOString(),
-          }))
+          deptRows.map(mapDepartmentRow),
+          readingRows.map(mapReadingRow),
+          alertRows.map(mapAlertRow),
+          wastageRows.map(mapWastageRow)
         );
 
-        const saved = [];
-        for (const rec of result.recommendations) {
-          const [upserted] = await db
-            .insert(aiRecommendations)
-            .values({
-              organizationId: orgId,
-              departmentId: rec.departmentId,
-              engine: rec.engine,
-              problemDetected: rec.problemDetected,
-              evidenceFromData: rec.evidenceFromData,
-              possibleReason: rec.possibleReason,
-              recommendedAction: rec.recommendedAction,
-              estimatedSavingsKwh: rec.estimatedSavingsKwh,
-              estimatedSavingsInr: rec.estimatedSavingsInr,
-              confidenceLevel: rec.confidenceLevel,
-              priority: rec.priority,
-              signatureHash: rec.signatureHash,
-              analyzedAt: new Date(result.analyzedAt),
-            })
-            .onConflictDoUpdate({
-              target: [aiRecommendations.organizationId, aiRecommendations.signatureHash],
-              set: {
+        const analyzedTimestamp = new Date(result.analyzedAt);
+        const saved = await Promise.all(
+          result.recommendations.map(async (rec) => {
+            const [upserted] = await db
+              .insert(aiRecommendations)
+              .values({
+                organizationId: orgId,
+                departmentId: rec.departmentId,
                 engine: rec.engine,
+                problemDetected: rec.problemDetected,
                 evidenceFromData: rec.evidenceFromData,
+                possibleReason: rec.possibleReason,
+                recommendedAction: rec.recommendedAction,
                 estimatedSavingsKwh: rec.estimatedSavingsKwh,
                 estimatedSavingsInr: rec.estimatedSavingsInr,
-                analyzedAt: new Date(result.analyzedAt),
-              },
-            })
-            .returning();
+                confidenceLevel: rec.confidenceLevel,
+                priority: rec.priority,
+                signatureHash: rec.signatureHash,
+                analyzedAt: analyzedTimestamp,
+              })
+              .onConflictDoUpdate({
+                target: [aiRecommendations.organizationId, aiRecommendations.signatureHash],
+                set: {
+                  engine: rec.engine,
+                  evidenceFromData: rec.evidenceFromData,
+                  estimatedSavingsKwh: rec.estimatedSavingsKwh,
+                  estimatedSavingsInr: rec.estimatedSavingsInr,
+                  analyzedAt: analyzedTimestamp,
+                },
+              })
+              .returning();
 
-          saved.push({
-            ...upserted,
-            departmentName: rec.departmentName,
-          });
-        }
+            return {
+              ...upserted,
+              departmentName: rec.departmentName,
+            };
+          })
+        );
 
         res.json({
           engine: result.engine,

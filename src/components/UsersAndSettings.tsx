@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Plus, Shield, Target } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
+import { addDaysIso, todayIsoDate } from '../lib/dateUtils';
 import { formatINR, formatKwh } from '../lib/energyCalculations';
 import type { UserRole } from '../lib/types';
 
@@ -280,14 +281,21 @@ export const SettingsView: React.FC = () => {
   const [fixedCharge, setFixedCharge] = useState(
     String(organization?.fixedMonthlyChargeInr ?? 0)
   );
-  const [effectiveFrom, setEffectiveFrom] = useState(() =>
-    new Date().toISOString().slice(0, 10)
-  );
+  const [effectiveFrom, setEffectiveFrom] = useState(() => todayIsoDate());
 
   const [goalTitle, setGoalTitle] = useState('');
   const [goalPct, setGoalPct] = useState('15');
   const [goalBaseline, setGoalBaseline] = useState('10000');
   const [goalDept, setGoalDept] = useState<number | ''>('');
+
+  useEffect(() => {
+    if (!organization) return;
+    setOrgName(organization.name);
+    setOrgType(organization.orgType);
+    setSpikePct(String(organization.alertSpikeThresholdPct));
+    setRateValue(String(organization.defaultRatePerKwh));
+    setFixedCharge(String(organization.fixedMonthlyChargeInr));
+  }, [organization]);
 
   return (
     <div className="space-y-6">
@@ -460,8 +468,8 @@ export const SettingsView: React.FC = () => {
         <form
           onSubmit={async (e) => {
             e.preventDefault();
-            const today = new Date().toISOString().slice(0, 10);
-            const future = new Date(Date.now() + 60 * 86400000).toISOString().slice(0, 10);
+            const today = todayIsoDate();
+            const future = addDaysIso(today, 60);
             const ok = await createEnergyGoal({
               title: goalTitle.trim(),
               departmentId: goalDept === '' ? null : Number(goalDept),
